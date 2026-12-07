@@ -14,8 +14,11 @@ import torch
 
 NODE = Path(__file__).resolve().parents[1] / "comfyui" / "ComfyUI-ROCm-FP8-Fastpath" / "__init__.py"
 
-pytestmark = pytest.mark.skipif(torch.version.hip is None or not torch.cuda.is_available(),
-                                reason="the node only patches ROCm builds")
+pytestmark = [
+    pytest.mark.skipif(torch.version.hip is None or not torch.cuda.is_available(),
+                       reason="the node only patches ROCm builds"),
+    pytest.mark.skipif(not NODE.exists(), reason="node source not found; run the tests from the checkout"),
+]
 
 
 def _fake_comfy_ops(new_signature):

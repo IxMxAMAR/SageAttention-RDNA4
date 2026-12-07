@@ -231,6 +231,7 @@ def test_smooth_k_is_always_on(dtype, head_dim):
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_triton_prologue_gives_the_same_bits_without_smooth_k(dtype):
+    pytest.importorskip("triton")
     code = """
         import hashlib, torch
         from sageattention.sk1_backend import try_sk1_t1
