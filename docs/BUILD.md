@@ -11,7 +11,8 @@ There are two independent build products:
 ## Requirements
 
 - Windows 10/11 with the MSVC build tools (C++ workload).
-- Python 3.12 with a ROCm build of PyTorch. The prebuilt wheels were built against
+- Python 3.12 or 3.13 with a ROCm build of PyTorch (a 3.13 build was reported working on v0.6.0; the release
+  wheels are cp312). The prebuilt wheels were built against
   `2.13.0+rocm10.0.0` and `2.14.0+rocm10.1.0`.
 - The ROCm SDK for gfx120X in the same environment. The Python SDK packages work: their
   `_rocm_sdk_devel` package provides clang and the HIP headers.

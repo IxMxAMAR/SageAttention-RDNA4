@@ -354,7 +354,7 @@ if NO_BUILD_EXT:
     # just `bool(ext_modules)`. With ext_modules emptied, setuptools would tag the
     # wheel py3-none-any and drop the payload under `.data/purelib/`. A dummy
     # Extension keeps the distribution marked as platform-specific so the wheel is
-    # tagged cp312-cp312-win_amd64 and the .pyd files sit at the wheel root.
+    # tagged for the building interpreter (cp312 or cp313, win_amd64) and the .pyd files sit at the wheel root.
     # `build_ext` is replaced with a no-op so the placeholder is never compiled;
     # the prebuilt `.pyd` files ship via package_data.
     from setuptools import Extension
@@ -372,7 +372,7 @@ if NO_BUILD_EXT:
     cmdclass = {"build_ext": NoOpBuildExt}
 
 # The wheel contains compiled .pyd files, so it must be tagged platform-specific
-# (cp312-cp312-win_amd64) rather than py3-none-any.
+# for the building interpreter (cp312 or cp313, win_amd64) rather than py3-none-any.
 try:
     from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
 
@@ -380,7 +380,8 @@ try:
         def get_tag(self):
             python, abi, plat = super().get_tag()
             if python == "py3":
-                python, abi = "cp312", "cp312"
+                tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+                python, abi = tag, tag
             return python, abi, plat
 
     cmdclass = {**cmdclass, "bdist_wheel": BdistWheelPlatform}
@@ -405,7 +406,7 @@ setup(
         "sageattention.sk1_backend": ["*.hsaco", "*.py"],
     },
     include_package_data=True,
-    python_requires=">=3.12,<3.13",
+    python_requires=">=3.12,<3.14",
     install_requires=[f"torch=={_stamp_value('BUILD_TORCH', TARGET_TORCH)}"],
     ext_modules=ext_modules,
     cmdclass=cmdclass,
