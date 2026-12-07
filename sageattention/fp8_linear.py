@@ -8,15 +8,17 @@
    (Krea2's mlp.down, 16384 -> 6144: 110 TF unsplit, 214 TF per half),
 3. one HIP pass sums the halves, applies the row scales and adds the bias.
 
-Returns None when the call is outside that (no GPU object for this arch, activations other than non-empty fp16/bf16,
-x on a device other than the current one, a weight that is not a contiguous e4m3 (N, K) tensor with one scale, K or N
-not a multiple of 16, K over 32768, or autograd needing a gradient through x or bias: the HIP passes are not
+Returns None when the call is outside that (no GPU object for this arch or one that does not load, which is logged
+once; activations other than non-empty fp16/bf16, x on a device other than the current one, a weight that is not a
+contiguous e4m3 (N, K) tensor on x's device with one scale, a bias that is not N values on x's device, K or N not a
+multiple of 16, K over 32768, or autograd needing a gradient through x or bias: the HIP passes are not
 differentiable), so the caller keeps its own path.
 """
 from __future__ import annotations
 
 import ctypes
 import os
+import sys
 
 import torch
 
@@ -36,20 +38,29 @@ def _functions(device):
         if not os.path.isfile(path):
             _FNS[device.index] = None
         else:
-            rt = HipRuntime()
-            with torch.cuda.device(device):
-                mod = rt.load_module(path)
-            _FNS[device.index] = (rt, {t: (rt.get_function(mod, "fp8_rowquant_" + t), rt.get_function(mod, "fp8_rowscale_" + t))
-                                       for t in _TAGS.values()})
+            # a failed load is kept as None, so the caller's own path serves every later call instead of each one
+            # reloading the file and raising
+            try:
+                rt = HipRuntime()
+                with torch.cuda.device(device):
+                    mod = rt.load_module(path)
+                _FNS[device.index] = (rt, {t: (rt.get_function(mod, "fp8_rowquant_" + t), rt.get_function(mod, "fp8_rowscale_" + t))
+                                           for t in _TAGS.values()})
+            except Exception as e:                                  # noqa: BLE001
+                _FNS[device.index] = None
+                sys.stderr.write("[sageattention] fp8_linear not used (the code object did not load: %s)\n" % e)
     return _FNS[device.index]
 
 
 def linear(x, w8, w_scale, bias=None):
-    if x.dtype not in _TAGS or w8.dtype != torch.float8_e4m3fn or not x.is_cuda or x.numel() == 0:
+    if x.dtype not in _TAGS or w8.dtype != torch.float8_e4m3fn or w8.dim() != 2 or not x.is_cuda or x.numel() == 0:
         return None
     if x.get_device() != torch.cuda.current_device():   # the launches use the current device's stream
         return None
     N, K = w8.shape
+    # the rescale pass reads N bias values through a raw device pointer
+    if w8.device != x.device or (bias is not None and (bias.device != x.device or bias.numel() != N)):
+        return None
     if x.shape[-1] != K or K % 16 or N % 16 or K > 32768 or w_scale.numel() != 1 or not w8.is_contiguous():
         return None
     if torch.is_grad_enabled() and (x.requires_grad or (bias is not None and bias.requires_grad)):

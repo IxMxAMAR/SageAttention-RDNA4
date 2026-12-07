@@ -99,6 +99,32 @@ def test_refusals_return_none():
     assert fp8_linear.linear(torch.zeros(4, 32784, device="cuda", dtype=torch.float16), long_k, ws) is None
 
 
+def test_weight_and_bias_the_launches_would_misread_are_refused():
+    # the rescale pass reads N bias values through a raw device pointer
+    x, w8, ws, bias = _inputs((16, 256), 128, torch.float16)
+    assert fp8_linear.linear(x, w8, ws, bias.cpu()) is None
+    assert fp8_linear.linear(x, w8, ws, bias[:64]) is None
+    assert fp8_linear.linear(x, w8.cpu(), ws) is None
+    assert fp8_linear.linear(x, w8.view(2, 64, 256), ws) is None
+
+
+def test_a_code_object_that_does_not_load_is_tried_once(monkeypatch, capsys):
+    from sageattention.sk1_backend import sk1_loader
+    tried = []
+
+    def load_module(self, hsaco):
+        tried.append(hsaco)
+        raise RuntimeError("hipModuleLoadData failed")
+
+    monkeypatch.setattr(fp8_linear, "_FNS", {})
+    monkeypatch.setattr(sk1_loader.HipRuntime, "load_module", load_module)
+    x, w8, ws, bias = _inputs((16, 256), 128, torch.float16)
+    assert fp8_linear.linear(x, w8, ws, bias) is None
+    assert fp8_linear.linear(x, w8, ws, bias) is None
+    assert len(tried) == 1
+    assert "fp8_linear not used" in capsys.readouterr().err
+
+
 def test_autograd_inputs_are_refused():
     # the HIP passes are not differentiable, so a call autograd has to see through goes back to the caller
     x, w8, ws, bias = _inputs((16, 256), 128, torch.float16)
