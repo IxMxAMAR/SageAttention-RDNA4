@@ -734,6 +734,9 @@ def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth
         return "device"
     if q.device != k.device or q.device != v.device:
         return "device"
+    # the launches use the current device's stream and a code object loaded per arch, not per device
+    if q.get_device() != torch.cuda.current_device():
+        return "device"
     # fp16 and bf16 are both 16 bits wide, so a mixed q/k/v triple would be silently misread
     if not (q.dtype == k.dtype == v.dtype):
         return "dtype"

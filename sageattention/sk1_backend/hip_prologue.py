@@ -111,7 +111,7 @@ class HipPrologue:
         D = int(k.shape[3])
         if D != HD:
             return "head_dim"
-        if k.device != v.device:
+        if k.device != v.device or k.get_device() != torch.cuda.current_device():
             return "device"
         r = strided_view_reason(k, "k")
         if r is not None:

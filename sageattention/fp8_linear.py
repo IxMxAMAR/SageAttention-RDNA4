@@ -9,9 +9,9 @@
 3. one HIP pass sums the halves, applies the row scales and adds the bias.
 
 Returns None when the call is outside that (no GPU object for this arch, activations other than non-empty fp16/bf16,
-a weight that is not a contiguous e4m3 (N, K) tensor with one scale, K or N not a multiple of 16, K over 32768, or
-autograd needing a gradient through x or bias: the HIP passes are not differentiable), so the caller keeps its own
-path.
+x on a device other than the current one, a weight that is not a contiguous e4m3 (N, K) tensor with one scale, K or N
+not a multiple of 16, K over 32768, or autograd needing a gradient through x or bias: the HIP passes are not
+differentiable), so the caller keeps its own path.
 """
 from __future__ import annotations
 
@@ -46,6 +46,8 @@ def _functions(device):
 
 def linear(x, w8, w_scale, bias=None):
     if x.dtype not in _TAGS or w8.dtype != torch.float8_e4m3fn or not x.is_cuda or x.numel() == 0:
+        return None
+    if x.get_device() != torch.cuda.current_device():   # the launches use the current device's stream
         return None
     N, K = w8.shape
     if x.shape[-1] != K or K % 16 or N % 16 or K > 32768 or w_scale.numel() != 1 or not w8.is_contiguous():

@@ -250,7 +250,8 @@ bit-identical rows above hold for short calls only with it. The kernel switches 
 `sageattn(..., sk1_backend=, sk1_i8pv=, sk1_int8=, sk1_bf16=)`.
 
 Strict mode is about loading the kernels, not about the list above. A call outside it (a mask,
-`return_lse`, an unsupported stride pattern) still falls back silently with a switch set to `1`.
+`return_lse`, an unsupported stride pattern, tensors on a GPU other than the current one) still falls
+back silently with a switch set to `1`.
 To see whether a call is served, call `sageattention.sk1_backend.try_sk1_t1(q, k, v,
 tensor_layout=...)` directly: it returns `(None, reason)` for a call it refuses.
 
