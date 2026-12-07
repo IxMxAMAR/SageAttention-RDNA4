@@ -5,6 +5,19 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
+## Unreleased (v0.6.1)
+
+- **Python 3.13 builds from source.** `setup.py` tags the wheel for the interpreter that builds it and accepts
+  Python 3.12 and 3.13. SimonSant built v0.6.0 for 3.13 on Windows with these two changes and measured it at the
+  speed of the cp312 wheel (#4). The release wheels stay cp312.
+- **The tests run from outside the checkout.** The fp8 node's tests skip when the node source is not next to them,
+  and the Triton prologue bit-identity test skips when Triton is not installed (#4).
+- **Tensors on a GPU other than the current one fall back** (`reason="device"`; `fp8_linear` returns `None`)
+  instead of launching on the current device's stream with code objects loaded there. Outputs on one GPU are
+  unchanged.
+- **F164 corrected:** PyTorch 2.14's `hipErrorInvalidKernelFile` on the test machine came from missing
+  `amd-torch-device-*` packages, not from the driver (#4).
+
 ## v0.6.0 — 2.2.0+amd.gfx12.6
 
 **As fast as ComfyUI's own comfy-kitchen attention and more accurate, with a third of PR #368's error.**

@@ -1532,6 +1532,8 @@ Replacing the Triton quantization step with hand-written HIP, an independent rev
 
 **Update (2026-10-29).** PyTorch 2.14 runs on newer drivers: a tester on Windows 10 with Adrenalin 26.8.1 (#3), and the test machine itself after Adrenalin 26.10.1 replaced the driver above. Only that older driver failed. On both, the PyTorch 2.14 wheel passes 97 of 97 tests, and on the test machine its output is bit-identical to the PyTorch 2.13 wheel on all 87 checked cells, including the head_dim 64 fallback rebuilt with LLVM 24. v0.4.0 ships a wheel for each.
 
+**Correction (2026-12-07).** The driver was not the cause. That evening's probes failed with `hipErrorInvalidKernelFile` at 21:27, 21:38, 21:43 and 21:47, and every probe from 21:53 on passed (three at 21:53, one at 21:56), all on the WHQL driver above. In between, at 21:52, `amd-torch-device-gfx1201` and `amd-torch-device-gfx12-0` were installed. AMD's PyTorch wheels keep the per-GPU code in those separate packages, which the `torch[device-gfx1201]` extra pulls; the first install had asked only for `rocm[device-gfx1201]`. SimonSant hit the same error on PyTorch 2.15 with the device packages missing, and installing them fixed it (#4). If PyTorch fails this way, check that they are installed before changing the driver.
+
 ### F165 — head_dim 64 on the HIP prologue <sub>(track H36)</sub>
 
 **Question.** The first head_dim 64 kernel (F156) lost mostly to about 0.2 ms of non-kernel work per call. With the HIP prologue removing most of that, does it beat PR #368?
