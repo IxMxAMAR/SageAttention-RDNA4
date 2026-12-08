@@ -170,8 +170,9 @@ The prebuilt wheels target exactly this stack:
 
 - Windows 10/11, Python 3.12
 - AMD Radeon RX 9070 or RX 9070 XT (`gfx1201`); the RX 9060 XT (`gfx1200`) is opt in, see below
-- PyTorch `2.13.0+rocm10.0.0` or `2.14.0+rocm10.1.0` (the ROCm Python packages AMD publishes for
-  gfx120X). There is one wheel for each; the one with `-214-` in its name is for 2.14
+- PyTorch `2.13.0+rocm10.0.0`, `2.14.0+rocm10.1.0` or `2.15.0+rocm10.2.0` (the ROCm Python packages
+  AMD publishes for gfx120X), installed with its `[device-gfx1201]` extra. There is one wheel for each;
+  the ones with `-214-` and `-215-` in their names are for 2.14 and 2.15
 
 Download the wheel for your PyTorch from [Releases](../../releases) and install it into the Python
 environment that runs your models. For ComfyUI that means ComfyUI's own venv. Close ComfyUI first.
@@ -179,12 +180,14 @@ environment that runs your models. For ComfyUI that means ComfyUI's own venv. Cl
 ```
 python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.6-cp312-cp312-win_amd64.whl       # PyTorch 2.13
 python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.6-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.6-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
 ```
 
 `python -c "import torch; print(torch.__version__)"` tells you which PyTorch you have. The kernels
-in both wheels compute bit-identical output; calls short enough to run SDPA use PyTorch's own
-kernel, which can differ between the two PyTorch versions. Installed next to the wrong PyTorch, the
-import stops and names the version it needs. `--no-deps` keeps pip from touching your PyTorch
+in all three wheels compute bit-identical output; calls short enough to run SDPA use PyTorch's own
+kernel, which can differ between PyTorch versions. Installed next to the wrong PyTorch, the import
+stops and names the version it needs. Without the `amd-torch-device-gfx1201` package that the
+`[device-gfx1201]` extra installs, PyTorch's own kernels fail with `hipErrorInvalidKernelFile`. `--no-deps` keeps pip from touching your PyTorch
 install.
 
 ### Linux

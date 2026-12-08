@@ -7,6 +7,9 @@ summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them
 
 ## Unreleased (v0.6.1)
 
+- **A PyTorch 2.15 wheel** (`2.15.0+rocm10.2.0`, `-215-` in its name), added to the v0.6.0 release on 2026-12-08:
+  the v0.6.0 code with its native extensions built against 2.15. All 186 v0.6.0 tests pass from the installed
+  wheel, and its output is bit-identical to the PyTorch 2.13 wheel's.
 - **Python 3.13 builds from source.** `setup.py` tags the wheel for the interpreter that builds it and accepts
   Python 3.12 and 3.13. SimonSant built v0.6.0 for 3.13 on Windows with these two changes and measured it at the
   speed of the cp312 wheel (#4). The release wheels stay cp312.
