@@ -201,6 +201,45 @@ def test_fused_qkv_views_served_bitwise(dtype, smooth_k):
     assert torch.equal(out, ref)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("i8pv", [True, False])
+def test_single_batch_view_with_a_batch_stride_past_int32_is_served(dtype, i8pv):
+    # A (1, H, N, D) view into a fused QKV buffer of more than 2**31 elements (MiniMax-H3 past ~99,900 tokens) has a
+    # batch stride past int32 that never moves an address. Served, with the bits of the same view whose batch stride
+    # is short; i8pv=False covers the older objects.
+    from sageattention.sk1_backend import try_sk1_t1
+    n, heads = 1000, 4
+    rs = 3 * heads * HEAD_DIM
+    g = torch.Generator(device="cuda").manual_seed(13)
+    buf = torch.randn(n * rs, device="cuda", dtype=dtype, generator=g)
+
+    def views(bstride):
+        return [buf.as_strided((1, heads, n, HEAD_DIM), (bstride, HEAD_DIM, rs, 1), i * heads * HEAD_DIM)
+                for i in range(3)]
+
+    out, reason = try_sk1_t1(*views(2 ** 31 + 2 ** 12), tensor_layout="HND", i8pv=i8pv)
+    assert out is not None, reason
+    ref, _ = try_sk1_t1(*views(n * rs), tensor_layout="HND", i8pv=i8pv)
+    assert torch.equal(out, ref)
+
+
+def test_strides_past_int32_on_longer_dims_are_still_refused():
+    from sageattention.sk1_backend.sk1_loader import strided_view_reason
+    t = torch.empty_strided((2, 4, 64, HEAD_DIM), (2 ** 31 + 8, 64 * HEAD_DIM, HEAD_DIM, 1), device="meta")
+    assert strided_view_reason(t) == "stride_int32"
+
+
+def test_triton_prologue_is_kept_from_offsets_past_int32():
+    # the Triton prologues form 32-bit element offsets; MiniMax-H3's fused K at 100,000 tokens reaches past that
+    from sageattention.sk1_backend import _check_triton_offsets
+    rs = 3 * 56 * HEAD_DIM
+    k = torch.empty_strided((1, 56, 100000, HEAD_DIM), (2 ** 33, HEAD_DIM, rs, 1), device="meta")
+    with pytest.raises(RuntimeError, match="Triton"):
+        _check_triton_offsets(k, k, 100032)
+    k = torch.empty_strided((1, 56, 99000, HEAD_DIM), (2 ** 33, HEAD_DIM, rs, 1), device="meta")
+    _check_triton_offsets(k, k, 99008)
+
+
 @pytest.mark.skipif(os.environ.get("SAGEATTN_SK1_PROLOGUE", "") not in ("", "hip"),
                     reason="SAGEATTN_SK1_PROLOGUE selects another prologue")
 def test_hip_prologue_is_the_default():

@@ -326,9 +326,11 @@ def strided_view_reason(t, name="t"):
        stride, require `stride[k+1] >= stride[k] * size[k]`. Sufficient, not necessary: it may
        refuse a non-overlapping pattern but never accepts an overlapping one. Size-1 dims must be
        dropped: `unsqueeze(0)` gives `B = 1` a batch stride smaller than the row stride.
-    7. `stride_int32`    -- any stride above `2**31 - 1`; the launch passes strides as 32-bit
-       arguments. Not covered: Triton's int32 element offsets could still wrap if a stride times
-       `N` overflows.
+    7. `stride_int32`    -- a stride above `2**31 - 1` on a dim longer than 1; the launch passes
+       strides as 32-bit arguments. A size-1 dim's stride never moves an address and is passed as 0
+       (`_strided_triple`), so a single-batch view into a long fused QKV buffer (MiniMax-H3 past
+       ~99,900 tokens) is served. The HIP code forms every offset in 64 bits; the Triton prologue
+       does not, and `try_sk1_t1` keeps calls past 32-bit offsets away from it.
     """
     if t.dim() != 4:
         return "rank"
@@ -347,7 +349,7 @@ def strided_view_reason(t, name="t"):
     for (s0, n0), (s1, _n1) in zip(dims, dims[1:]):
         if s1 < s0 * n0:
             return "stride_overlap"
-    if any(s > _INT32_MAX for s in st):
+    if any(st[i] > _INT32_MAX for i in range(4) if sh[i] > 1):
         return "stride_int32"
     return None
 
@@ -358,7 +360,9 @@ def _strided_triple(t, name):
     Legal views are exactly those `strided_view_reason` accepts; the launch is raw and nothing
     downstream bounds-checks, so anything else is refused with the guard's own reason. Tags:
     `"hnd_contig"` (contiguous HND), `"nhd_phys"` (physical NHD read as HND, i.e.
-    `transpose(1, 2).is_contiguous()`) and `"general"` (e.g. MiniMax-H3's fused-QKV view).
+    `transpose(1, 2).is_contiguous()`) and `"general"` (e.g. MiniMax-H3's fused-QKV view). A size-1
+    dim's stride is given as 0: it is only ever multiplied by index 0, and it may not fit the 32-bit
+    launch argument.
     """
     r = strided_view_reason(t, name)
     if r is not None:
@@ -372,7 +376,8 @@ def _strided_triple(t, name):
         tag = "nhd_phys"
     else:
         tag = "general"
-    return int(t.stride(2)), int(t.stride(1)), int(t.stride(0)), tag
+    rs, hs, bs = (int(t.stride(i)) if t.size(i) > 1 else 0 for i in (2, 1, 0))
+    return rs, hs, bs, tag
 
 
 class Sk1Attn:
@@ -509,8 +514,6 @@ class Sk1Attn:
         # the Q load is a 16-byte `f16x8`: every (b,h,row) start must be 16-byte aligned
         for nm, tr in (("q", qtr), ("out", otr)):
             rs, hs, bs = tr[0], tr[1], tr[2]
-            if rs <= 0 or hs <= 0 or bs <= 0:
-                raise ValueError("%s strides must be positive; got %s" % (nm, (rs, hs, bs)))
             if rs % 8 or hs % 8 or bs % 8:
                 raise ValueError("%s strides must be multiples of 8 elements (16-byte Q loads); "
                                  "got %s" % (nm, (rs, hs, bs)))

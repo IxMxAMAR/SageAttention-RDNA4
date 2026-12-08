@@ -719,6 +719,15 @@ def bf16_status() -> dict:
                             _BACKEND_BN_FAILED))
 
 
+def _check_triton_offsets(k, v, n_pad):
+    """The Triton prologues form 32-bit element offsets (the HIP prologue 64-bit), so a call whose K/V views or
+    quantised outputs reach past that range raises here and falls back instead of reading wrapped addresses."""
+    B, H, _, D = (int(x) for x in k.shape)
+    ends = [sum((int(n) - 1) * int(s) for n, s in zip(t.shape, t.stride())) for t in (k, v)]
+    if max(ends + [B * H * n_pad * D - 1]) > 2 ** 31 - 1:
+        raise RuntimeError("K/V element offsets past 2**31 - 1 for the Triton prologue")
+
+
 def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth_k, smooth_v,
                  attn_mask):
     import torch
@@ -942,6 +951,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 res = (hp.quant_kv(k, v, n_pad=n_pad, smooth_k=bool(smooth_k), int8=False)
                        if hp is not None else None)
                 if res is None:
+                    _check_triton_offsets(kk, vv, n_pad)
                     from . import quant_kv_v8t_b as QB
                     res = QB.prologue_bf16_fused(k, v, n_pad=n_pad, smooth_k=bool(smooth_k))
                 k8, sk, v8t, sv = res
@@ -950,6 +960,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 res = (hp.quant_kv(kk, vv, n_pad=n_pad, smooth_k=bool(smooth_k), int8=False)
                        if hp is not None else None)
                 if res is None:
+                    _check_triton_offsets(kk, vv, n_pad)
                     from . import quant_kv_v8t_n as QN
                     res = QN.prologue_fp8_fused_strided(kk, vv, n_pad=n_pad,
                                                         smooth_k=bool(smooth_k))
@@ -965,6 +976,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 res = (hp.quant_kv(k, v, n_pad=n_pad, smooth_k=bool(smooth_k), int8=True)
                        if hp is not None else None)
                 if res is None:
+                    _check_triton_offsets(kk, vv, n_pad)
                     from . import quant_kv_v8t_i8_n as QI8N
                     res = QI8N.prologue_i8_fused_contig(k, v, n_pad=n_pad,
                                                         smooth_k=bool(smooth_k))
@@ -974,6 +986,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 res = (hp.quant_kv(kk, vv, n_pad=n_pad, smooth_k=bool(smooth_k), int8=True)
                        if hp is not None else None)
                 if res is None:
+                    _check_triton_offsets(kk, vv, n_pad)
                     from . import quant_kv_v8t_i8_n as QI8N
                     res = QI8N.prologue_i8_fused_strided(kk, vv, n_pad=n_pad,
                                                          smooth_k=bool(smooth_k))
@@ -987,6 +1000,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
             res = (hp.quant_kv(k, v, n_pad=n_pad, smooth_k=bool(smooth_k), int8=False)
                    if hp is not None else None)
             if res is None:
+                _check_triton_offsets(kk, vv, n_pad)
                 from . import quant_kv_v8t as QV
                 _, _, k8, sk, v8t, sv = QV.prologue_fp8_fused(q, k, v, n_pad=n_pad,
                                                               smooth_k=bool(smooth_k))
@@ -998,6 +1012,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
             res = (hp.quant_kv(kk, vv, n_pad=n_pad, smooth_k=bool(smooth_k), int8=False)
                    if hp is not None else None)
             if res is None:
+                _check_triton_offsets(kk, vv, n_pad)
                 from . import quant_kv_v8t_n as QN
                 res = QN.prologue_fp8_fused_strided(kk, vv, n_pad=n_pad,
                                                     smooth_k=bool(smooth_k))

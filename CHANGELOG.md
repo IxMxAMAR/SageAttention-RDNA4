@@ -15,6 +15,11 @@ summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them
 - **Tensors on a GPU other than the current one fall back** (`reason="device"`; `fp8_linear` returns `None`)
   instead of launching on the current device's stream with code objects loaded there. Outputs on one GPU are
   unchanged.
+- **MiniMax-H3 past about 99,900 tokens stays on the kernels.** Its single-batch q/k/v views into the fused QKV
+  buffer have a batch stride past 2³¹ elements, and the stride rule refused that although a size-1 dim's stride
+  never moves an address, so those calls fell back to PR #368's path. Size-1 dims are now passed with stride 0. The
+  Triton prologue, the one part with 32-bit offsets, refuses calls past that range instead of relying on the old
+  rule.
 - **`fp8_linear` returns `None` for a weight or bias its launches would misread** (on another device, a bias that
   is not N values, a weight that is not 2-D), and a code object that does not load is tried once and logged, so
   the caller's own path serves the layer instead of every call raising.
