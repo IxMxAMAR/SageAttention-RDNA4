@@ -5,11 +5,18 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
-## Unreleased (v0.6.1)
+## v0.6.1 — 2.2.0+amd.gfx12.7
 
-- **A PyTorch 2.15 wheel** (`2.15.0+rocm10.2.0`, `-215-` in its name), added to the v0.6.0 release on 2026-12-08:
-  the v0.6.0 code with its native extensions built against 2.15. All 186 v0.6.0 tests pass from the installed
-  wheel, and its output is bit-identical to the PyTorch 2.13 wheel's.
+**A PyTorch 2.15 wheel, long MiniMax-H3 videos kept on the kernels, and fallbacks where calls could misfire. The
+kernels and their output are unchanged.**
+
+- **Wheels for PyTorch 2.13, 2.14 and 2.15** (`2.15.0+rocm10.2.0`, `-215-` in its name; the same build of v0.6.0 was
+  added to that release on 2026-12-08). The kernels compute bit-identical output under all three.
+- **MiniMax-H3 past about 99,900 tokens stays on the kernels.** Its single-batch q/k/v views into the fused QKV
+  buffer have a batch stride past 2³¹ elements, and the stride rule refused that although a size-1 dim's stride
+  never moves an address, so those calls fell back to PR #368's path. Size-1 dims are now passed with stride 0. The
+  Triton prologue, the one part with 32-bit offsets, refuses calls past that range instead of relying on the old
+  rule.
 - **Python 3.13 builds from source.** `setup.py` tags the wheel for the interpreter that builds it and accepts
   Python 3.12 and 3.13. SimonSant built v0.6.0 for 3.13 on Windows with these two changes and measured it at the
   speed of the cp312 wheel (#4). The release wheels stay cp312.
@@ -18,11 +25,6 @@ summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them
 - **Tensors on a GPU other than the current one fall back** (`reason="device"`; `fp8_linear` returns `None`)
   instead of launching on the current device's stream with code objects loaded there. Outputs on one GPU are
   unchanged.
-- **MiniMax-H3 past about 99,900 tokens stays on the kernels.** Its single-batch q/k/v views into the fused QKV
-  buffer have a batch stride past 2³¹ elements, and the stride rule refused that although a size-1 dim's stride
-  never moves an address, so those calls fell back to PR #368's path. Size-1 dims are now passed with stride 0. The
-  Triton prologue, the one part with 32-bit offsets, refuses calls past that range instead of relying on the old
-  rule.
 - **`fp8_linear` returns `None` for a weight or bias its launches would misread** (on another device, a bias that
   is not N values, a weight that is not 2-D), and a code object that does not load is tried once and logged, so
   the caller's own path serves the layer instead of every call raising.
