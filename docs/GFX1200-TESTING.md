@@ -7,8 +7,8 @@ script, and send back two files. Budget about 15 minutes.
 RX 9070 XT (`gfx1201`). The RX 9060 XT is `gfx1200`: the same RDNA4 instruction set, a different
 chip. Since v0.4.0 the wheel carries `gfx1200` builds of every kernel the default paths use, and
 their machine code is byte-identical to the `gfx1201` builds. But nobody has run them on a 9060 XT
-yet, so they ship switched off. Until someone confirms them, a 9060 XT keeps getting PR #368's
-kernels, exactly as before.
+yet, so they ship switched off. Until someone confirms them, a 9060 XT gets PyTorch's SDPA: the
+release wheels' build of PR #368's extension has no `gfx1200` code.
 
 If you'd rather not, that's completely fine: nothing changes for you.
 
@@ -16,12 +16,12 @@ If you'd rather not, that's completely fine: nothing changes for you.
 
 You need ComfyUI already working on Windows with PyTorch `2.13.0+rocm10.0.0` (see the main README).
 
-Download the v0.4.0 wheel from [Releases](../../../releases) and install it into ComfyUI's own
+Download the latest wheel from [Releases](../../../releases) and install it into ComfyUI's own
 Python. Close ComfyUI first. `--no-deps` matters, it keeps pip away from your PyTorch:
 
 ```powershell
 C:\ComfyUI\venv\Scripts\python.exe -m pip install --no-deps --force-reinstall `
-  sageattention-2.2.0+amd.gfx12.7-cp312-cp312-win_amd64.whl
+  sageattention-2.2.0+amd.gfx12.8-cp312-cp312-win_amd64.whl
 ```
 
 Use your own ComfyUI path. On the portable build the Python is `python_embeded\python.exe`.
@@ -43,7 +43,7 @@ starts:
 $env:SAGEATTN_SK1_GFX1200 = "1"
 ```
 
-- **Unset, on a 9060 XT:** today's behaviour, PR #368's kernels.
+- **Unset, on a 9060 XT:** today's behaviour, PyTorch's SDPA.
 - **`1`, on a 9060 XT:** the `gfx1200` builds.
 - **`1`, on any other card:** no effect. The card always picks its own builds; the switch only
   permits `gfx1200`.
@@ -81,9 +81,9 @@ switch            ON | SAGEATTN_SK1_GFX1200 = 1
 gfx1200 objects   ALL PRESENT
 would load        attn_fp8qk_f16.gfx1201.hsaco
 ------------------------------------------------------------------------------
-served by         {'_BACKEND_I8': 'attn_int8qk_f16.gfx1201.hsaco'}
-output            finite | absmax 0.0927
-vs fallback       max |diff| = 0.0057
+served by         {'int8_pv gfx1201 device 0': 'attn_i8pv_*.gfx1201.hsaco'}
+output            finite | absmax 0.0552978515625
+vs fp32 SDPA      relative error 0.00906 (int8 kernels on an RX 9070 XT: about 0.01)
   OK: the gfx1201 objects served this call
 ```
 
@@ -97,7 +97,7 @@ On a 9060 XT with the switch on, it should say:
 | `would load` | a name ending `.gfx1200.hsaco` | the package picked the gfx1200 builds |
 | **`served by`** | **names ending `.gfx1200.hsaco`** | **the proof: these are the code objects that actually ran your call. Empty means it fell back** |
 | `output` | `finite` | no NaN or Inf |
-| `vs fallback` | a small number, around 0.01 | close to PR #368's result on the same input |
+| `vs fp32 SDPA` | a small number, around 0.01 | close to exact attention on the same input |
 
 If `served by` is empty or shows `.gfx1201.hsaco` names on a 9060 XT, that is the finding. Don't try
 to fix it, just send the files.

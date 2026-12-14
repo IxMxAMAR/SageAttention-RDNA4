@@ -1740,3 +1740,32 @@ The rotation costs nothing in the prologue, but the kernels with it were 3–4 %
 SDPA, though, is faster than every int8 path on short calls. Timed by wall clock with the whole device synchronized, head_dim 64 SDPA takes 0.19–0.79 of PR #368's time on cross-attention to 77 text tokens and on self-attention up to about 1000 tokens, and head_dim 128 SDPA takes 0.34–0.79 of this package's int8 kernels up to 512 tokens at 48 heads. For both head dims the int8 paths catch up at about 2.7·10⁹ for B·H·Nq·Nk·D. So on gfx12 a call below 2³¹, without `return_lse`, now runs SDPA. Against the previous routing, on NHD calls as ComfyUI passes them: SDXL's cross-attention takes 0.48–0.64 of the time when the GPU is the bottleneck (0.33–0.48 back to back), an SD3-like joint text call 0.62–0.81, head_dim 64 self-attention at 1024 tokens 0.78–0.81, head_dim 128 at 130 / 512 tokens 0.38–0.40 / 0.76–0.79, and Krea2's text-fusion calls 0.11–0.37. Relative error falls from 0.013–0.047 to 0.0002–0.0022 (the bf16 output's own rounding). Calls above the bar are unchanged. `SAGEATTN_SDPA_SHORT=0` keeps them on the int8 paths.
 
 **Status:** v0.6.0. No head_dim 64 int8 kernel.
+
+## 17. A robustness pass (v0.7)
+
+Accuracy, robustness and speed suggestions for every kernel and module, each checked by measurement before
+anything changed. The entries below are the ones that needed one.
+
+### F186 — Non-finite input came out finite <sub>(v0.7)</sub>
+
+**Question.** `fmaxf` returns the non-NaN operand, and every amax and scale floor used it. Does a NaN or Inf in Q, K or V reach the output as it does under SDPA?
+
+**Result.** One bad element in head 0 of a (1, 8, 1024, 128) call, on v0.6.1. SDPA gives a NaN query row for Q, a NaN head for K and a NaN channel for V. A NaN in Q or K came out finite on every path (int8 P·V, both fallbacks, the Triton prologue, PR #368's extension); a NaN in V was finite on the fallbacks; an Inf in K was finite on the int8 P·V path. The fix takes the amax as an integer max of |x|'s bits, where a NaN sorts above +inf and finite values keep their order, so finite results are unchanged. The int8 P·V kernel turns P into bytes and sums the bytes for the row sum, so a NaN cannot pass through softmax: a non-finite Q row starts its row sum as NaN, and a non-finite key sets its head's per-channel V scales, which multiply every output element, to NaN. Holding `c_q` live into the epilogue instead spilled one VGPR in the fp16 mixed object. On the 18 captures and three random shapes the int8 P·V and native outputs keep their v0.6.1 bits (630 outputs across five paths before F187), and kernel time on Krea2's 8771-token calls is 0.994–1.000× v0.6.1's (A/A twin 1.000).
+
+**Status:** shipped in v0.7.0. The Triton fallback prologue (K, V) and PR #368's extension (Q, K) still hide a NaN.
+
+### F187 — The fallback's fp8 P fold and small V <sub>(v0.7)</sub>
+
+**Question.** The fallback objects fold `p * amax_v / S` into e4m3, with `S = max(max_j sv(j), 1)` chosen so that inputs with |V| ≤ 448 kept their bits. Does a fixed `S = 1` cost accuracy when V is small?
+
+**Result.** The 18 captures with V multiplied by 0.05 / 0.15 / 1 / 5 / 50, mean relative error against fp64 SDPA. fp16 int8 Q·K fallback, `S = max(…, 1)`: 0.036 / 0.022 / 0.0157 / 0.0150 / 0.0149; `S = max_j sv(j)`: 0.0149 at every scale. bf16 fp8 Q·K: 0.040 / 0.027 / 0.0213 / 0.0206 / 0.0207 against 0.0207. With S fixed the small-|V| folds fall into e4m3 subnormals; normalised by the largest row, the largest key sits at the top of the e4m3 range whatever the scale.
+
+**Status:** shipped in v0.7.0. The fallback tier's output bits change; the int8 P·V path does not use the fold.
+
+### F188 — Suggestions that did not hold up <sub>(v0.7)</sub>
+
+**Question.** Four suggestions came with estimates rather than measurements: lower the int8 P·V prologue's V tile floor from 1e-4 to 1e-30; skip the compute of waves with no live query row (estimated 2.6 % at 4097 queries); read the group K scale from the LDS copy instead of global memory; take the Triton prologue's K mean in fp64 like the HIP one's.
+
+**Result.** V floor: none of the 114,304 tiles of the 18 captures (fp16 and bf16) comes within 1000× of 1e-4. With one 10⁴–10⁷× V outlier whose softmax weight is near zero, the error grows in proportion to the outlier with either floor: the mean shift keeps the other tiles far above the floor, and the damage is the outlier's own tile, whose other 63 keys quantise to zero, that is to the V mean. With a pair of outliers that cancel in the mean, 1e-30 is at most 2 % better and at 10⁷× worse (2.13 against 0.999). Dead waves: 0.98–1.006× at 4097 queries with the A/A twin as wide, 0.993–1.001× on Krea2's calls. LDS scale: 0.993–1.009×, slower on NHD. K mean: the two prologues' outputs differ by at most 2.3·10⁻⁴ relative, with equal mean error (0.01488 fp16, 0.02072 bf16) and neither better more often.
+
+**Status:** refuted; none changed. A test holds the two prologues within 1e-3 of each other.

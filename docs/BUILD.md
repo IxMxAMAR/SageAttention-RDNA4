@@ -45,6 +45,11 @@ To package extensions you have already built (for example after changing only Py
 python setup.py --no-build-ext bdist_wheel
 ```
 
+It refuses a tree without the stamp or without both extensions for the running Python, and, when the
+stamp records the extensions' sha256 (`build_ext` writes them after compiling), extensions that differ.
+The stamp's `BUILD_ARCH` lists the gfx12 targets compiled in; `sageattn` sends calls on any other gfx12
+card to SDPA.
+
 ## 2. The kernel code objects
 
 ```

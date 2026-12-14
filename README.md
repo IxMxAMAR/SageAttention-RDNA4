@@ -17,6 +17,23 @@ which this package builds on and falls back to, it is 1.2–1.4× faster on non-
 its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.4× faster non-causal and
 2.6–3.2× faster causal. Calls too short to gain from int8 are handed to SDPA.
 
+## What's new in v0.7
+
+A robustness release: the default kernels' output and speed are unchanged.
+
+- **NaN and Inf stay visible.** A non-finite element in Q, K or V used to be quantized to a finite
+  value, so the output looked plausible where SDPA returns NaN. Now the query row, the head or the
+  channel comes out non-finite, as under SDPA.
+- **More calls go to SDPA instead of misfiring:** calls that need gradients (the kernels have no
+  backward pass), empty calls, and gfx12 cards the PR #368 extension in the wheel was not built for,
+  such as the RX 9060 XT without `SAGEATTN_SK1_GFX1200=1`.
+- **The fallback kernels are more accurate on small V.** Their fp8 P·V scale now follows the largest
+  V row: error 0.015 instead of 0.036 with V scaled by 0.05, and 0.0149 instead of 0.0157 at the
+  real captures' own scale.
+- `sageattn_varlen` and `qk_quant_gran="per_thread"` no longer fail with a `NameError`.
+- Per-device caches, one log line per distinct failure, and a `--no-build-ext` build that checks the
+  prebuilt extensions it packages.
+
 ## What's new in v0.6
 
 - **int8 for both products.** Q·K and the attention weights times V both run on the int8 matrix
@@ -178,9 +195,9 @@ Download the wheel for your PyTorch from [Releases](../../releases) and install 
 environment that runs your models. For ComfyUI that means ComfyUI's own venv. Close ComfyUI first.
 
 ```
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.7-cp312-cp312-win_amd64.whl       # PyTorch 2.13
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.7-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.7-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.8-cp312-cp312-win_amd64.whl       # PyTorch 2.13
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.8-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.8-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
 ```
 
 `python -c "import torch; print(torch.__version__)"` tells you which PyTorch you have. The kernels
@@ -209,9 +226,10 @@ out = sageattn(q, k, v, tensor_layout="HND", is_causal=False)   # q, k, v: (B, H
 
 ComfyUI: start it with `--use-sage-attention`.
 
-A call below 2³¹ multiply-adds (B·H·Nq·Nk·D) without `return_lse` runs PyTorch's SDPA. The
-hand-written kernels take a larger call when **all** of these hold; anything else goes to the gfx12
-kernel from PR #368, with the same results contract:
+A call below 2³¹ multiply-adds (B·H·Nq·Nk·D) without `return_lse` runs PyTorch's SDPA, and so does
+a call that needs gradients, an empty call, or a call on a gfx12 card the PR #368 extension was not
+built for. The hand-written kernels take a larger call when **all** of these hold; anything else goes
+to the gfx12 kernel from PR #368, with the same results contract:
 
 - the GPU is `gfx1201` (or `gfx1200` with `SAGEATTN_SK1_GFX1200=1`), the HIP runtime resolves,
   and the code object loads;

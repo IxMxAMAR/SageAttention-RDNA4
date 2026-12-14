@@ -5,6 +5,54 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
+## v0.7.0 — 2.2.0+amd.gfx12.8
+
+**NaN and Inf stay visible, more calls reach SDPA instead of misfiring, and the fallback kernels are
+more accurate on small V. The default kernels' output is bit-identical to v0.6.1 on finite input and
+their speed is unchanged.**
+
+- **Non-finite input gives non-finite output.** `fmaxf` drops a NaN, so a NaN in Q, K or V (and an Inf
+  in K on the default path) was quantized to a finite int8 or fp8 value: on v0.6.1 a NaN in Q or K gave
+  finite output on every path, where SDPA gives a NaN query row or head. The amax and scale floors now keep a NaN (an integer
+  max on |x|, equal to `fmaxf` on finite input). The int8 P·V kernels cannot carry it through their P
+  bytes, so a non-finite Q row starts its row sum as NaN and a non-finite key sets its head's channel
+  scales to NaN. Kernel time on Krea2's 8771-token calls: 0.994–1.000× v0.6.1's. The Triton fallback
+  prologue (used only when the HIP prologue cannot load) and PR #368's extension still hide a NaN.
+- **Calls that need gradients go to SDPA.** The kernels have no backward pass, so their output had no
+  `grad_fn`.
+- **gfx12 cards the extension was not built for go to SDPA** instead of launching code the extension
+  does not have. The release wheels' extension is built for `gfx1201` only, so an RX 9060 XT without
+  `SAGEATTN_SK1_GFX1200=1` now gets SDPA. The build stamp records the targets (`BUILD_ARCH`).
+- **The fallback kernels' fp8 P·V scale follows the largest V row** instead of a fixed 1, which sent
+  small-|V| weights into e4m3 subnormals. On the 18 real captures with V scaled by 0.05, the fp16
+  int8 Q·K fallback's error is 0.015 instead of 0.036 and the bf16 one's 0.021 instead of 0.040; at
+  the captures' own scale 0.0149 instead of 0.0157. The fallback tier's output bits change; the
+  default int8 P·V kernels are not affected.
+- **Empty calls go to SDPA**, and the native entry point checks its inputs with exceptions instead of
+  `assert`s, which `python -O` strips.
+- **`sageattn_varlen` and `qk_quant_gran="per_thread"` work again**: both raised `NameError` because the
+  Triton kernels were bound lazily and these paths never bound them.
+- **Strict mode re-raises** an `ImportError` from the prebuilt backend instead of falling back.
+- **Per-device caches.** Loaded objects and the HIP prologue are kept per (arch, device), a failed
+  load is remembered with its reason instead of retried on every call, and each distinct failure is
+  logged once (up to 16) instead of only the first message per process.
+- **`SK1_HIP_DLL` may not name a HIP runtime other than the one PyTorch loaded.**
+- **`--no-build-ext` checks what it packages**: the stamp, both extensions for the running Python, and
+  their sha256 when the stamp records it.
+- **The gfx1200 probe** keeps its call on the kernels, compares against fp32 SDPA, lists the int8 P·V
+  objects it used and checks that their gfx1200 builds are present, and writes its report even when
+  the call fails.
+- **The fp8 node's `comfy.ops` probe never raises** after its earlier patches are applied.
+- **Dead code removed**: about 900 lines of unused Triton kernels, the bf16 Triton prologue and
+  helpers with no caller. The Triton fallback quantizes only K and V (it used to quantize Q and drop
+  it) and uses relative imports.
+- Tried and not kept (F188): a dead-wave guard in the int8 P·V kernel (estimated 2.6 % at 4097
+  queries) took 0.98–1.006× the time with an A/A twin as wide; reading the group K scale from LDS was
+  neutral to 0.8 % slower; a V tile floor of 1e-30 instead of 1e-4 changed no real tile (none of
+  114,304 was within 1000× of it) and made a synthetic 10⁷× outlier worse. The HIP and Triton
+  prologues' K means differ by at most 2.3e-4 relative in output, with equal error; a test now holds
+  them to 1e-3.
+
 ## v0.6.1 — 2.2.0+amd.gfx12.7
 
 **A PyTorch 2.15 wheel, long MiniMax-H3 videos kept on the kernels, and fallbacks where calls could misfire. The
