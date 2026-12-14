@@ -207,11 +207,17 @@ def _apply():
 
 
 def _pertoken_interface_change(cops):
-    """What section 5 relies on in comfy.ops and is missing, or "" when all of it is there."""
+    """What section 5 relies on in comfy.ops and is missing, or "" when all of it is there. Never raises: sections
+    1-4 are already applied when this runs, so an exception here would leave them active behind a log line saying
+    nothing was patched."""
     for name in ("CastBiasWeightContext", "MixedPrecisionOp", "mixed_precision_ops", "pick_operations"):
         if not hasattr(cops, name):
             return "no comfy.ops." + name
-    if "weight_only_quant" not in inspect.signature(cops.mixed_precision_ops().Linear.forward_comfy_cast_weights).parameters:
+    try:
+        params = inspect.signature(cops.mixed_precision_ops().Linear.forward_comfy_cast_weights).parameters
+    except Exception as e:                                          # noqa: BLE001
+        return "cannot inspect mixed_precision_ops (%s: %s)" % (type(e).__name__, e)
+    if "weight_only_quant" not in params:
         return "forward_comfy_cast_weights has no weight_only_quant"
     return ""
 
@@ -219,4 +225,4 @@ def _pertoken_interface_change(cops):
 try:
     _apply()
 except Exception:
-    log.exception("[ROCm-FP8-Fastpath] failed to apply, ComfyUI will run unpatched")
+    log.exception("[ROCm-FP8-Fastpath] failed while applying; any patch applied before the failure stays active")

@@ -161,3 +161,18 @@ def test_without_comfy_kitchen_hip_kernel_every_call_uses_hipblaslt(monkeypatch,
     fp8.scaled_mm_v2(a, torch.zeros(8, 16384, device="cuda").to(torch.float8_e4m3fn).t(), scale_a=s, scale_b=s,
                      out_dtype=torch.bfloat16)
     assert calls == [("hipblaslt", 16384)]
+
+
+def test_per_token_skipped_when_comfy_ops_cannot_be_inspected(monkeypatch, caplog):
+    ops, _, _ = _install(monkeypatch)
+    original = ops.pick_operations
+
+    def broken(*args, **kwargs):
+        raise TypeError("mixed_precision_ops() changed")
+    ops.mixed_precision_ops = broken
+    _load(caplog)
+    assert ops.pick_operations is original
+    assert "failed while applying" not in caplog.text
+    assert "cannot inspect mixed_precision_ops" in caplog.text
+    active = [r.getMessage() for r in caplog.records if "ACTIVE:" in r.getMessage()]
+    assert len(active) == 1 and "hipblaslt-gemm" in active[0] and "per-token-fp8" not in active[0]
