@@ -14,7 +14,7 @@ It answers, in one process and in this order:
  2. whether the gfx1200 code objects are in the installed package;
  3. whether the opt-in switch is on, and which object set the package therefore picked;
  4. which code objects actually served the call (the file name of every object it loaded);
- 5. whether the output is finite, and how far it is from the package's own fallback path.
+ 5. whether the output is finite, and how far it is from an fp32 torch SDPA reference.
 
 It uses random tensors only: no model, no workflow, no image. Paths in the report have your home
 directory replaced with `~`, so the file is safe to post.
@@ -54,8 +54,22 @@ def sha256(path):
         return None
 
 
+def redact_all(x):
+    """`redact` applied to every string in the report: error messages carry paths too."""
+    if isinstance(x, dict):
+        return {k: redact_all(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [redact_all(v) for v in x]
+    if isinstance(x, str) and HOME and HOME != "~":
+        i = x.lower().find(HOME.lower())
+        while i >= 0:
+            x = x[:i] + "~" + x[i + len(HOME):]
+            i = x.lower().find(HOME.lower())
+    return x
+
+
 def emit(rep, a):
-    blob = json.dumps(rep, indent=1, sort_keys=True, default=str)
+    blob = json.dumps(redact_all(rep), indent=1, sort_keys=True, default=str)
     if a.out:
         with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(blob + "\n")
@@ -71,8 +85,11 @@ def main():
     ap.add_argument("--out", metavar="FILE", default=None,
                     help="write the JSON report to FILE (UTF-8). Use this instead of shell "
                          "redirection: PowerShell merges stderr into a redirected file.")
-    ap.add_argument("--n", type=int, default=1024, help="sequence length for the served-call check")
+    ap.add_argument("--n", type=int, default=2048, help="sequence length for the served-call check")
     a = ap.parse_args()
+    # Short calls go to torch SDPA by default, so the probe would never reach a kernel; the switch is read when
+    # the package is imported, which happens below.
+    os.environ["SAGEATTN_SDPA_SHORT"] = "0"
 
     def say(*parts):
         if not a.json:
@@ -165,37 +182,48 @@ def main():
         rep["note"] = "no GPU visible to torch; nothing was called"
     else:
         import torch
+        import torch.nn.functional as F
         torch.manual_seed(1234)
         B, H, N, D = 1, 8, a.n, 128
         q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16) * 0.5 for _ in range(3))
-        out = SA.sageattn(q, k, v, tensor_layout="HND", is_causal=False)
-        torch.cuda.synchronize()
-        off = SA.sageattn(q, k, v, tensor_layout="HND", is_causal=False, sk1_backend=False)
-        torch.cuda.synchronize()
+        try:
+            out = SA.sageattn(q, k, v, tensor_layout="HND", is_causal=False)
+            torch.cuda.synchronize()
+        except Exception as e:  # the report is still written: the error IS the result
+            rep["served"] = dict(call_error="%s: %s" % (type(e).__name__, e))
+            say("call             ", "FAILED:", rep["served"]["call_error"])
+            emit(rep, a)
+            return 1
+        ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
         served = {}
-        for name in CACHES:
+        for key, obj in dict(getattr(SB, "_I8PV", {})).items():   # the default int8 P.V objects
+            served["int8_pv %s device %s" % key] = (obj if isinstance(obj, str)
+                                                    else "attn_i8pv_*.%s.hsaco" % getattr(obj, "arch", "?"))
+        for name in CACHES:                                       # the older objects, if a call fell to them
             mod = getattr(SB, name, None)
             if mod is not None:
                 p = getattr(mod, "hsaco_path", None)
                 served[name] = os.path.basename(p) if p else str(mod)[:80]
-        rep["served"] = dict(objects=served, arch_loaded=getattr(SB, "_ARCH_LOADED", None),
+        rel = float((out.float() - ref).norm() / ref.norm())
+        rep["served"] = dict(objects=served, cache_key=getattr(SB, "_CACHE_KEY", None),
                              out_shape=list(out.shape), out_dtype=str(out.dtype),
                              out_finite=bool(torch.isfinite(out).all().item()),
                              out_absmax=float(out.abs().max().item()),
                              n_nonfinite=int((~torch.isfinite(out)).sum().item()),
-                             max_abs_diff_vs_fallback=float((out.float() - off.float()).abs().max().item()),
-                             fallback_finite=bool(torch.isfinite(off).all().item()))
+                             rel_err_vs_fp32_sdpa=rel)
         say("-" * 78)
         say("served by        ", served if served else "NOTHING -- the package fell back")
         say("output           ", "finite" if rep["served"]["out_finite"] else "HAS NON-FINITE VALUES",
             "| absmax", rep["served"]["out_absmax"])
-        say("vs fallback      ", "max |diff| = %.6g" % rep["served"]["max_abs_diff_vs_fallback"])
+        say("vs fp32 SDPA     ", "relative error %.3g (int8 kernels on an RX 9070 XT: about 0.01)" % rel)
         if not served:
             say("  !! no code object was loaded: the call did NOT use the prebuilt kernels")
         elif all(n.endswith(".gfx1200.hsaco") for n in served.values()) and rep["device_arch"] == "gfx1200":
             say("  OK: the gfx1200 objects served this call")
         elif all(n.endswith(".gfx1201.hsaco") for n in served.values()):
             say("  OK: the gfx1201 objects served this call")
+        else:
+            say("  !! some objects did not load; see 'served by'")
 
     say("-" * 78)
     emit(rep, a)
