@@ -30,6 +30,12 @@ typedef _Float16       f16;
 #define HD   128
 #define VROW 132       // LDS row stride of the byte tile that is transposed for V8T
 
+// max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
+// and a NaN's bits sort above +inf. Equal to fmaxf on every finite input.
+__device__ __forceinline__ float max_keep_nan(float a, float b) {
+  return __int_as_float(max(__float_as_int(a), __float_as_int(b)));
+}
+
 // round half to even, then clamp to [-128, 127]
 __device__ __forceinline__ u8 i8_rne(float x) {
   float fl = floorf(x);
@@ -236,10 +242,15 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
   float kmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < 32; t++) kmax = fmaxf(kmax, fabsf(kv[t]));
-  kmax = fmaxf(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 1));
-  kmax = fmaxf(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 2));
+  for (int t = 0; t < 32; t++) kmax = max_keep_nan(kmax, fabsf(kv[t]));
+  kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 1));
+  kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 2));
   const float krow = kmax;
+  // A non-finite key makes every output row of its head non-finite under SDPA. The int8 P bytes cannot carry
+  // that, so the head's per-channel V scale, which every output element is multiplied by, does.
+  if (live && !__builtin_isfinite(krow)) {
+    for (int t = 0; t < 32; t++) SV[(long long)bh * N_pad + q * 32 + t] = __builtin_nanf("");
+  }
   // the 16-key group: a wave32 holds 8 rows (4 lanes each), so a group is two waves
   kmax = fmaxf(kmax, __shfl_xor(kmax, 4, 32));
   kmax = fmaxf(kmax, __shfl_xor(kmax, 8, 32));

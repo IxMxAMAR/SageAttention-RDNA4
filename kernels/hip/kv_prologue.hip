@@ -53,6 +53,12 @@ __device__ __forceinline__ u32 fp8_4(float a, float b, float c, float d) {
 }
 __device__ __forceinline__ u8 fp8_1(float x) { return (u8)pk2(x, 0.0f); }
 
+// max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
+// and a NaN's bits sort above +inf. Equal to fmaxf on every finite input.
+__device__ __forceinline__ float max_keep_nan(float a, float b) {
+  return __int_as_float(max(__float_as_int(a), __float_as_int(b)));
+}
+
 // round-half-to-EVEN (floor + the explicit half-even test), then the [-128,127] clamp
 __device__ __forceinline__ u8 i8_rne(float x) {
   float fl = floorf(x);
@@ -137,14 +143,14 @@ __device__ __forceinline__ void quant_kv_body(
   }
   float kmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < 32; t++) kmax = fmaxf(kmax, fabsf(kv[t]));
-  kmax = fmaxf(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 1));
-  kmax = fmaxf(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 2));
+  for (int t = 0; t < 32; t++) kmax = max_keep_nan(kmax, fabsf(kv[t]));
+  kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 1));
+  kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 2));
   // `tl.maximum(amax/SCALE, FLOOR)` -- correctly-rounded division, same as Triton's `arith.divf`.
   // FLOOR is the caller's floor and applies to the int8 K scale only. Triton hard-codes
   // `EPS = 1e-12` for the fp8-K scale and for V's scale; a caller-supplied `floor` there would
   // silently diverge from Triton on every live row whose scale is below it.
-  float sk = fmaxf(__fdiv_rn(kmax, KINT8 ? 127.0f : 448.0f), KINT8 ? FLOOR : 1e-12f);
+  float sk = max_keep_nan(__fdiv_rn(kmax, KINT8 ? 127.0f : 448.0f), KINT8 ? FLOOR : 1e-12f);
   if (q == 0) SK[(long long)bh * N_pad + n] = live ? sk : 1.0f;
 
   #pragma unroll
@@ -178,11 +184,11 @@ __device__ __forceinline__ void quant_kv_body(
   }
   float vmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < 32; t++) vmax = fmaxf(vmax, fabsf(vv[t]));
-  vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vmax, 1));
-  vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vmax, 2));
+  for (int t = 0; t < 32; t++) vmax = max_keep_nan(vmax, fabsf(vv[t]));
+  vmax = max_keep_nan(vmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vmax, 1));
+  vmax = max_keep_nan(vmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vmax, 2));
   // Triton hard-codes EPS = 1e-12 for V's scale; FLOOR is int8-K only.
-  float sv = fmaxf(__fdiv_rn(vmax, 448.0f), 1e-12f);
+  float sv = max_keep_nan(__fdiv_rn(vmax, 448.0f), 1e-12f);
   if (q == 0) SV[(long long)bh * N_pad + n] = live ? sv : 0.0f;
 
   #pragma unroll

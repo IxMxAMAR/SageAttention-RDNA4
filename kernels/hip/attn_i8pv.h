@@ -62,6 +62,12 @@ typedef _Float16 qo_t;
 typedef f16x8 qo8_t;
 #endif
 
+// max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
+// and a NaN's bits sort above +inf. Equal to fmaxf on every finite input.
+__device__ __forceinline__ float max_keep_nan(float a, float b) {
+  return __int_as_float(max(__float_as_int(a), __float_as_int(b)));
+}
+
 __device__ __forceinline__ float clamp127(float x) { return fminf(fmaxf(x, -128.0f), 127.0f); }
 
 // four already-integral floats -> four int8 in one VGPR (rint first: the hardware pack truncates)
@@ -185,9 +191,9 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
   for (int dt = 0; dt < 8; ++dt)
 #pragma unroll
-    for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(qv[dt][e]));
-  amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-  amax = fmaxf(amax, 1e-12f);
+    for (int e = 0; e < 8; ++e) amax = max_keep_nan(amax, fabsf(qv[dt][e]));
+  amax = max_keep_nan(amax, __shfl_xor(amax, 16, 32));
+  amax = max_keep_nan(amax, 1e-12f);
   const float qinv = I8_MAX / amax;
   const float c_q = sm_scale * LOG2E * (amax / I8_MAX);
   i32x2 qf[8];
@@ -224,7 +230,9 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[nt][e] = 0.f;
-  float m_i = -INFINITY, l_i = 0.f, bias_i = 0.f, R = -INFINITY;
+  // A non-finite Q row has a NaN or infinite c_q. Its row sum starts as NaN, so the row comes out NaN as under SDPA
+  // (the P bytes cannot carry it).
+  float m_i = -INFINITY, l_i = __builtin_isfinite(c_q) ? 0.f : __builtin_nanf(""), bias_i = 0.f, R = -INFINITY;
   const float* const fb = SV + bh * N_pad + HD + n_tiles;
 
   // Interior tiles (every key in range, no causal mask) run a copy of the body with no skip or mask code;
@@ -433,7 +441,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[nt][e] -= bias_i;
-  const float inv = l_i > 0.f ? 1.0f / l_i : 0.f;
+  const float inv = l_i != 0.f ? 1.0f / l_i : 0.f;  // l_i >= 0, or NaN
   if (qrow < Nq) {
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {

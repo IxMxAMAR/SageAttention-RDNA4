@@ -34,6 +34,12 @@ __device__ __forceinline__ int pk4(float a, float b, float c, float d) {
   return __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
 }
 
+// max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
+// and a NaN's bits sort above +inf. Equal to fmaxf on every finite input.
+__device__ __forceinline__ float max_keep_nan(float a, float b) {
+  return __int_as_float(max(__float_as_int(a), __float_as_int(b)));
+}
+
 __device__ __forceinline__ float clamp448(float x) { return fminf(fmaxf(x, -P_SCALE), P_SCALE); }
 
 // int8 clamp.  The caller rounds to nearest even first, as PR #368's float_to_int8_nearby_gfx12 does.
@@ -101,10 +107,10 @@ __device__ __forceinline__ void attn_body(const _Float16* __restrict__ Q, const 
       for (int e = 0; e < 8; ++e) qh[dt][e] = (_Float16)0.f;
     }
 #pragma unroll
-    for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf((float)qh[dt][e]));
+    for (int e = 0; e < 8; ++e) amax = max_keep_nan(amax, fabsf((float)qh[dt][e]));
   }
-  amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-  amax = fmaxf(amax, 1e-12f);
+  amax = max_keep_nan(amax, __shfl_xor(amax, 16, 32));
+  amax = max_keep_nan(amax, 1e-12f);
   const float qinv = I8_MAX / amax;
   const float c_q = sm_scale * LOG2E * (amax / I8_MAX);
   i32x2 qf[8];
@@ -285,7 +291,7 @@ __device__ __forceinline__ void attn_body(const _Float16* __restrict__ Q, const 
     const float l = __shfl(l_i, 8 * lh + e, 32);
     // acc is (448/S) * sum(p*v) because the prologue staged SV' = SV/S, so the
     // epilogue must carry S.  With Sb == 1.0f this is fl(1.0f/(l*448)) exactly.
-    inv[e] = l > 0.f ? Sb / (l * P_SCALE) : 0.f;
+    inv[e] = l != 0.f ? Sb / (l * P_SCALE) : 0.f;  // l >= 0, or NaN
   }
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) {

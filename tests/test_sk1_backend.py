@@ -97,6 +97,24 @@ def test_large_v_outlier_stays_finite(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("which", ["q", "k", "v"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+@pytest.mark.parametrize("i8pv", [True, False])
+def test_non_finite_input_is_not_hidden(dtype, which, bad, i8pv):
+    # Under SDPA a bad Q element makes its query row non-finite, a bad V element its channel, and a bad K element
+    # every row of the head (NaN) or the rows that score it +inf (inf). Quantising the element to a finite int8 or
+    # fp8 value must not turn that into plausible output; the other heads stay finite.
+    q, k, v = _rand_qkv(1, 8, 512, seed=3, dtype=dtype)
+    dict(q=q, k=k, v=v)[which][0, 0, 9, 3] = bad
+    out = _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=i8pv)
+    if which == "k":
+        assert not out[0, 0].isfinite().all()
+    else:
+        assert not {"q": out[0, 0, 9], "v": out[0, 0, :, 3]}[which].isfinite().any()
+    assert out[0, 1:].isfinite().all()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_fallback_error_does_not_grow_as_v_shrinks(dtype):
     # The fp8 P fold is scaled by the largest key's V scale, so small V does not fall into e4m3 subnormals.
     q, k, v = _rand_qkv(1, 8, 1024, seed=4, dtype=dtype)
