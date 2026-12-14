@@ -384,8 +384,10 @@ def gfx1200_status() -> dict:
         except Exception:
             pass
         return out
-    names = ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_fp8qk_bf16_strided",
-             "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
+    names = ("attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
+             "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
+             "kv_prologue_i8pv", "attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16",
+             "attn_fp8qk_bf16_strided", "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
     return dict(switch=bool(SK1_GFX1200), default_on=bool(SK1_GFX1200_DEFAULT_ON),
                 archs=list(SK1_GFX1200_ARCHS), supported_archs=list(SUPPORTED_ARCHS),
                 base_arch=_SEL_ARCH, selected_now=_arch_now(),
