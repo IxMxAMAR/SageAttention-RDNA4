@@ -60,18 +60,28 @@ class I8pv:
         self.f_quant = {dt: self.rt.get_function(mod, "kv_prologue_i8pv_quant_" + t) for dt, t in TAGS.items()}
         self._fns = {}
         self._keep = None
+        self._keep_pro = None
 
     def functions(self, dtype, strided):
         """((grp_fwd, grp_fwd_causal), (mix_fwd, mix_fwd_causal)) for one dtype and layout."""
         key = (dtype, strided)
-        if key not in self._fns:
-            pair = []
-            for kind in ("grp", "mix"):
-                name = "attn_i8pv_%s_%s%s" % (kind, TAGS[dtype], "_strided" if strided else "")
-                mod = self.rt.load_module(object_path(name, self.arch))
-                pair.append((self.rt.get_function(mod, name + "_fwd"), self.rt.get_function(mod, name + "_fwd_causal")))
-            self._fns[key] = tuple(pair)
-        return self._fns[key]
+        fns = self._fns.get(key)
+        if fns is None:
+            # a failure is cached as its message: retrying would reload (and leak) the object that did load
+            try:
+                pair = []
+                for kind in ("grp", "mix"):
+                    name = "attn_i8pv_%s_%s%s" % (kind, TAGS[dtype], "_strided" if strided else "")
+                    mod = self.rt.load_module(object_path(name, self.arch))
+                    pair.append((self.rt.get_function(mod, name + "_fwd"),
+                                 self.rt.get_function(mod, name + "_fwd_causal")))
+                fns = tuple(pair)
+            except Exception as e:                                  # noqa: BLE001
+                fns = "the int8 P.V objects for %s did not load: %s" % (key, e)
+            self._fns[key] = fns
+        if isinstance(fns, str):
+            raise RuntimeError(fns)
+        return fns
 
     def prologue(self, k, v, smooth_k, st):
         """k, v: logical (B, H, N, 128) views; st: the stream handle. Returns k8, sk, v8t, sv, vmean, n_pad."""

@@ -122,9 +122,6 @@ def rocm_bin_dir() -> str:
     second, independent HIP runtime in the process; hence the already-loaded image is preferred.
     The answer is kept for the process, since every kernel family builds its own `HipRuntime`.
     """
-    override = os.environ.get("SK1_HIP_DLL")
-    if override and os.path.isfile(override):
-        return os.path.dirname(override)
     # let torch load its own copy before we look for it
     try:
         import torch
@@ -132,6 +129,7 @@ def rocm_bin_dir() -> str:
             torch.cuda.current_stream()
     except Exception:
         pass
+    loaded = None
     if _IS_WINDOWS:
         # the loaded image by name; enumerating every module takes ~40 ms in ComfyUI's process
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -141,9 +139,20 @@ def rocm_bin_dir() -> str:
         h = k32.GetModuleHandleW(_hip_lib_names()[0])
         buf = ctypes.create_unicode_buffer(4096)
         if h and k32.GetModuleFileNameW(h, buf, 4096):
-            return os.path.dirname(buf.value)
-    for m in _enum_amdhip_modules():
-        return os.path.dirname(m["path"])
+            loaded = buf.value
+    if loaded is None:
+        for m in _enum_amdhip_modules():
+            loaded = m["path"]
+            break
+    override = os.environ.get("SK1_HIP_DLL")
+    if override and os.path.isfile(override):
+        # a second HIP image would receive torch's stream handles and device pointers
+        same = lambda a, b: os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))  # noqa: E731
+        if loaded is not None and not same(override, loaded):
+            raise RuntimeError("SK1_HIP_DLL=%s is not the HIP runtime torch loaded (%s); unset it" % (override, loaded))
+        return os.path.dirname(override)
+    if loaded is not None:
+        return os.path.dirname(loaded)
     for c in _candidate_bins():
         if not c:
             continue

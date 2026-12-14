@@ -15,7 +15,8 @@ the attention kernels in `kernels/hip/` need, per (b,h):
                                                    irrelevant because K8 is 0 there)
   V8T  (128, N_pad)  e4m3, V TRANSPOSED, rows >= N zero
   SV   (N_pad,)      fp32, rows >= N set to 0.0
-The unfused path produced these with `prologue_fp8` (3 launches of `_quant_rows_fp8`), four torch
+The unfused research path produced these with `prologue_fp8` (3 launches of `_quant_rows_fp8`, in
+`research/triton/quant_triton.py`), four torch
 pad ops (`_pad_tokens`) and one `transpose(-1,-2).contiguous()`. At (1,48,8771,128) that is about
 486 MB of traffic; the fused kernel moves about 162 MB and issues one launch.
 
@@ -34,9 +35,9 @@ import torch
 import triton
 import triton.language as tl
 
-from quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
+from .quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
 
-__all__ = ["quant_kv_pad_v8t_fp8", "prologue_fp8_fused", "n_pad_for"]
+__all__ = ["quant_kv_pad_v8t_fp8", "prologue_kv_fused", "n_pad_for"]
 
 
 @triton.jit
@@ -142,19 +143,15 @@ def quant_kv_pad_v8t_fp8(k, v, n_pad=None, block_n=64, block_d=None,
     return k8, sk, v8t, sv
 
 
-def prologue_fp8_fused(q, k, v, n_pad=None, smooth_k=False, block_n=64, out=None):
-    """The SK1 prologue: Q via the shipped quantiser, K/V via the fused pad+transpose kernel.
-
-    Returns `(q8, sq, k8, sk, v8t, sv)`.  `smooth_k=True` uses the SAME `kseq_mean_fp8(k)` tensor
-    the shipped `prologue_fp8` uses (F065), so the K bytes are comparable on that axis.
+def prologue_kv_fused(k, v, n_pad=None, smooth_k=False, block_n=64):
+    """fp16 or bf16 `(B,H,N,D)` k/v -> `(k8, sk, v8t, sv)` via the fused pad+transpose kernel (Q is quantised by
+    the attention kernel itself). Every load widens to fp32, which is exact for both dtypes. `smooth_k=True`
+    subtracts `kseq_mean_fp8(k)`. The pad rows are written by the kernel (`K8`/`V8T` = 0, `SK` = 1.0, `SV` = 0.0).
     """
-    from quant_triton import quant_rows_fp8, kseq_mean_fp8
-    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    q8, sq = quant_rows_fp8(q)
+    from .quant_triton import kseq_mean_fp8
+    if k.shape != v.shape:
+        raise ValueError("k and v shapes differ: %s vs %s" % (tuple(k.shape), tuple(v.shape)))
+    k, v = k.contiguous(), v.contiguous()
     if smooth_k:
-        mu = kseq_mean_fp8(k)
-        k8, sk, v8t, sv = quant_kv_pad_v8t_fp8(k, v, n_pad=n_pad, block_n=block_n,
-                                               mean=mu, n_seq=k.shape[2], out=out)
-    else:
-        k8, sk, v8t, sv = quant_kv_pad_v8t_fp8(k, v, n_pad=n_pad, block_n=block_n, out=out)
-    return q8, sq, k8, sk, v8t, sv
+        return quant_kv_pad_v8t_fp8(k, v, n_pad=n_pad, block_n=block_n, mean=kseq_mean_fp8(k), n_seq=k.shape[2])
+    return quant_kv_pad_v8t_fp8(k, v, n_pad=n_pad, block_n=block_n)

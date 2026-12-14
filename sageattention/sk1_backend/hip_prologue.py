@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import os
+import sys
 
 import torch
 
@@ -62,6 +63,22 @@ REFUSALS = ("not_cuda", "rank", "shape", "dtype_mismatch", "bf16_int8", "dtype",
                        "stride_overlap", "stride_int32"))
 
 
+_ERRORS_LOGGED = set()
+
+
+def _log_error(msg):
+    """One stderr line per distinct launch or allocation error (at most 16): the call still falls back, but the
+    cause is not lost."""
+    if msg in _ERRORS_LOGGED or len(_ERRORS_LOGGED) >= 16:
+        return
+    _ERRORS_LOGGED.add(msg)
+    try:
+        sys.stderr.write("[sageattention] HIP prologue failed, the Triton prologue serves the call: %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:                                          # pragma: no cover
+        pass
+
+
 def n_pad_for(N: int) -> int:
     """SK1's N_pad contract: a multiple of 64."""
     return ((int(N) + BN - 1) // BN) * BN
@@ -88,9 +105,6 @@ class HipPrologue:
         #: HIP dereferences `kernelParams` asynchronously: keep argument blocks alive past the launch.
         self._keep = collections.deque(maxlen=128)
 
-    def describe(self):
-        return "%s sha256=%s symbols=%d" % (
-            os.path.basename(self.path), _sha256(self.path)[:16], len(self.fns) + len(self.means))
 
     # ------------------------------------------------------------------ the contract
     def check(self, k, v, n_pad, int8):
@@ -175,7 +189,8 @@ class HipPrologue:
                      ctypes.c_int64(v.stride(2)),
                      ctypes.c_float(float(floor)), ctypes.c_int(1 if mean is not None else 0)]
             vals, arr = self.rt.launch(fn, (n_pad // BN, BH, 1), (NT, 1, 1), 0, torch_stream(), kargs)
-        except Exception:  # noqa: BLE001 - the fallback contract is "never raises"
+        except Exception as e:  # noqa: BLE001 - the fallback contract is "never raises"
+            _log_error("%s: %s" % (type(e).__name__, e))
             return self._refuse("launch")
         self._keep.append((kargs, vals, arr))
         self.n_kv_launches += 1
@@ -201,33 +216,3 @@ class HipPrologue:
                                    0, torch_stream(), margs)
         self._keep.append((margs, vals, arr))
         self.n_mean_launches += 1
-
-    def kseq_mean(self, k):
-        """The `smooth_k` sequence-axis mean `(B, H, D)` fp32, or `None` if refused.
-
-        Deterministic: fp64 accumulation of widened fp16/bf16 inputs, one fp32 rounding at the end.
-        Never raises: an allocation or launch failure returns the refusal `"mean_launch"`.
-        """
-        if k.dim() != 4 or not k.is_cuda or k.dtype not in (torch.float16, torch.bfloat16):
-            return self._refuse("mean_dtype")
-        B, H, N, D = (int(x) for x in k.shape)
-        if D != HD:
-            return self._refuse("mean_head_dim")
-        r = strided_view_reason(k, "k")
-        if r is not None:
-            return self._refuse("mean_" + r)
-        try:
-            mean = torch.empty((B * H, D), dtype=torch.float32, device=k.device)
-            self._launch_mean(k, mean, N, H)
-        except Exception:  # noqa: BLE001 - never raises
-            return self._refuse("mean_launch")
-        return mean.view(B, H, D)
-
-
-def _sha256(p):
-    import hashlib
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        for b in iter(lambda: fh.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()

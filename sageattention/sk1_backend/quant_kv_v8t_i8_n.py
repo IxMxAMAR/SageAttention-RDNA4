@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
+from .quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
 
 __all__ = ["quant_kv_pad_v8t_i8_strided", "prologue_i8_fused_strided",
            "prologue_i8_fused_contig", "kseq_mean_fp8_strided", "n_pad_for"]
@@ -43,7 +43,7 @@ def n_pad_for(N: int) -> int:
 
 # `kseq_mean_fp8_strided` is layout-generic (it reads `(b,h,row)` strides and never touches Q), so it
 # is reused from the fp8 strided module rather than written again.
-from quant_kv_v8t_n import kseq_mean_fp8_strided  # noqa: E402
+from .quant_kv_v8t_n import kseq_mean_fp8_strided  # noqa: E402
 
 
 @triton.jit
@@ -155,13 +155,11 @@ def prologue_i8_fused_strided(k, v, n_pad=None, smooth_k=False, block_n=64, floo
 
 
 def prologue_i8_fused_contig(k, v, n_pad=None, smooth_k=False, block_n=64, floor=1e-12):
-    """The contiguous-HND int8 prologue, K/V only.
-
-    Same arithmetic as `quant_kv_v8t_i8.prologue_i8_fused` minus the discarded `quant_rows_fp8(q)`,
-    and with the mean taken from the contiguous `kseq_mean_fp8`. Returns `(k8, sk, v8t, sv)`.
+    """The contiguous-HND int8 prologue, K/V only (Q is quantised by the attention kernel itself), with the
+    mean taken from the contiguous `kseq_mean_fp8`. Returns `(k8, sk, v8t, sv)`.
     """
-    from quant_triton import kseq_mean_fp8
-    from quant_kv_v8t_i8 import quant_kv_pad_v8t_i8
+    from .quant_triton import kseq_mean_fp8
+    from .quant_kv_v8t_i8 import quant_kv_pad_v8t_i8
     if not (k.is_contiguous() and v.is_contiguous()):
         raise ValueError("prologue_i8_fused_contig expects contiguous k/v")
     if smooth_k:

@@ -30,7 +30,7 @@ import torch
 import triton
 import triton.language as tl
 
-from quant_triton import EPS, SCALE_MAX, _cvt2d, _kseq_finalize_mean, _next_pow2
+from .quant_triton import EPS, SCALE_MAX, _cvt2d, _kseq_finalize_mean, _next_pow2
 
 __all__ = ["quant_kv_pad_v8t_strided", "prologue_fp8_fused_strided", "kseq_mean_fp8_strided",
            "n_pad_for"]
@@ -184,8 +184,7 @@ def quant_kv_pad_v8t_strided(k, v, n_pad=None, block_n=64, block_d=None, mean=No
 
 
 def prologue_fp8_fused_strided(k, v, n_pad=None, smooth_k=False, block_n=64):
-    """K/V only -- Q is quantised by the SK1 kernel itself and `prologue_fp8_fused`'s `q8`/`sq`
-    outputs are discarded by `try_sk1_t1` (`__init__.py`), so this path does not compute them.
+    """K/V only -- Q is quantised by the SK1 kernel itself, so this path does not compute `q8`/`sq`.
 
     Returns `(k8, sk, v8t, sv)`.  `smooth_k=True` uses the strided sequence mean above, which is
     bit-identical to the contiguous `kseq_mean_fp8` on the same data.

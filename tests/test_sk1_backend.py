@@ -418,7 +418,7 @@ def test_i8pv_failed_load_keeps_no_inputs_alive(monkeypatch):
         del q
     gc.collect()
     assert all(r() is None for r in refs)
-    assert isinstance(sk1._I8PV["gfx1201"], str)
+    assert len(sk1._I8PV) == 1 and all(isinstance(x, str) for x in sk1._I8PV.values())
 
 
 def _unequal_qkv(nq, nkv, h=4, seed=11, layout="HND", dtype=torch.float16):

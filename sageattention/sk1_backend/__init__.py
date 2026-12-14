@@ -55,10 +55,7 @@ from __future__ import annotations
 import os
 import sys
 
-# `quant_kv_v8t` does `from quant_triton import ...` as a flat top-level import
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
 
 __all__ = ["available", "try_sk1_t1", "ENVELOPE", "SUPPORTED_ARCHS",
            "device_arch", "arch_supported", "SK1_INT8", "SK1_INT8_STRICT", "int8_status",
@@ -236,7 +233,8 @@ _BACKEND_B = None
 _BACKEND_B_FAILED = None
 _BACKEND_BN = None
 _BACKEND_BN_FAILED = None
-_LOGGED = False
+_LOGGED = set()
+_LOG_CAP = 16
 #: arch -> loaded `i8pv.I8pv`, or the message of the error its load raised
 _I8PV = {}
 #: `sk1_loader.strided_view_reason`, imported once on first use: `_envelope_ok` runs the guard three
@@ -296,11 +294,11 @@ def _arch_refusal_reason(device=None) -> str:
 
 
 def _log_once(reason: str) -> None:
-    """At most one short line per process, and never an exception out of the logging itself."""
-    global _LOGGED
-    if _LOGGED:
+    """One short line per distinct reason (at most `_LOG_CAP` per process), never an exception out of the logging
+    itself. Per reason, not per process: a benign first refusal must not hide a later load or launch failure."""
+    if reason in _LOGGED or len(_LOGGED) >= _LOG_CAP:
         return
-    _LOGGED = True
+    _LOGGED.add(reason)
     try:
         sys.stderr.write("[sageattention] SK1 backend not used (%s); using the shipped path.\n"
                          % reason)
@@ -321,20 +319,17 @@ if _sk1_prol_env in ("hip", "triton"):
 else:
     SK1_PROLOGUE = SK1_PROLOGUE_DEFAULT
 
-_HIP_P = None
-_HIP_P_TRIED = False
-#: the arch the loaded prologue was built for
-_HIP_P_ARCH = None
-_PROLOGUE_LOGGED = 0
+#: The loaded HIP prologue per `(arch, device index)`: a module is bound to the device it was loaded on.
+_HIP_PS = {}
+_PROLOGUE_LOGGED = set()
 
 
 def _log_prologue(msg: str) -> None:
-    """The prologue's own at-most-8-lines logger; not `_log_once`, which owns the "SK1 backend not
+    """The prologue's own logger, one line per distinct message; not `_log_once`, which owns the "SK1 backend not
     used" line."""
-    global _PROLOGUE_LOGGED
-    if _PROLOGUE_LOGGED >= 8:
+    if msg in _PROLOGUE_LOGGED or len(_PROLOGUE_LOGGED) >= _LOG_CAP:
         return
-    _PROLOGUE_LOGGED += 1
+    _PROLOGUE_LOGGED.add(msg)
     try:
         sys.stderr.write("[sageattention] HIP prologue: %s\n" % msg)
         sys.stderr.flush()
@@ -343,27 +338,25 @@ def _log_prologue(msg: str) -> None:
 
 
 def _hip_prologue(arch=None):
-    """The loaded HIP prologue object, or `None`. Loaded once per process; never raises.
+    """The loaded HIP prologue object, or `None`. Loaded once per arch and device; never raises.
 
-    Per-arch like every `_load_*` (default: `_arch_now()`), so a gfx1201 prologue can never serve a
-    gfx1200 call.
+    Keyed like every `_load_*` (arch default: `_arch_now()`), so a gfx1201 prologue can never serve a gfx1200 call
+    and a module loaded on one device never serves another.
     """
-    global _HIP_P, _HIP_P_TRIED, _HIP_P_ARCH
+    import torch
     arch = arch or _arch_now()
-    if _HIP_P_TRIED and _HIP_P_ARCH == arch:
-        return _HIP_P
-    _HIP_P_TRIED = True
-    _HIP_P_ARCH = arch
-    _HIP_P = None
-    if SK1_PROLOGUE != "hip":
-        return None
-    try:
-        from .hip_prologue import HipPrologue, hsaco_path_for
-        _HIP_P = HipPrologue(hsaco_path=hsaco_path_for(arch))
-    except Exception as e:                                      # noqa: BLE001
-        _log_prologue("the HIP prologue did not load (%s); the Triton prologue serves the calls" % e)
-        _HIP_P = None
-    return _HIP_P
+    key = (arch, torch.cuda.current_device())
+    if key in _HIP_PS:
+        return _HIP_PS[key]
+    p = None
+    if SK1_PROLOGUE == "hip":
+        try:
+            from .hip_prologue import HipPrologue, hsaco_path_for
+            p = HipPrologue(hsaco_path=hsaco_path_for(arch))
+        except Exception as e:                                  # noqa: BLE001
+            _log_prologue("the HIP prologue did not load (%s); the Triton prologue serves the calls" % e)
+    _HIP_PS[key] = p
+    return p
 
 
 def packaged_hsaco_path(arch=None) -> str:
@@ -435,9 +428,11 @@ def available() -> bool:
     return True
 
 
-#: The arch the cached objects were loaded for. A cache built for one arch must never serve a call
-#: routed for the other, so every `_load_*` is keyed on it and a mismatch drops the caches.
-_ARCH_LOADED = None
+#: The `(arch, device index)` the loader caches below currently hold. A module is bound to the device it was loaded
+#: on and to its arch's object set, so every `_load_*` is keyed on both; the other keys' caches wait in
+#: `_CACHE_STASH`, so alternating devices neither shares a module nor reloads one.
+_CACHE_KEY = None
+_CACHE_STASH = {}
 
 #: Every loader cache and its "already failed" flag. An arch change must drop all of them: a call
 #: can load the int8 object and then fall through to the fp8 one, so dropping only `_BACKEND` would
@@ -453,19 +448,18 @@ _ARCH_CACHES = (
 
 
 def _cache_arch(arch, cache_name, failed_name):
-    """Drop every loader cache if it was built for a different arch, and record the arch.
-
-    The HIP prologue cache also drops itself via `_HIP_P_ARCH`; it is reset here too so the two
-    cannot disagree.
-    """
-    global _ARCH_LOADED, _HIP_P, _HIP_P_TRIED, _HIP_P_ARCH
-    if _ARCH_LOADED != arch:
+    """Swap the loader caches to this `(arch, current device)`, keeping the previous key's caches, and return
+    `arch`."""
+    global _CACHE_KEY
+    import torch
+    key = (arch, torch.cuda.current_device())
+    if _CACHE_KEY != key:
+        if _CACHE_KEY is not None:
+            _CACHE_STASH[_CACHE_KEY] = {name: globals()[name] for name in _ARCH_CACHES}
+        saved = _CACHE_STASH.pop(key, {})
         for name in _ARCH_CACHES:
-            globals()[name] = None
-        _HIP_P = None
-        _HIP_P_TRIED = False
-        _HIP_P_ARCH = None
-        _ARCH_LOADED = arch
+            globals()[name] = saved.get(name)
+        _CACHE_KEY = key
     return arch
 
 
@@ -556,16 +550,15 @@ def _load_i8n(arch=None):
         return None
 
 
-_I8PV_LOGGED = 0
+_I8PV_LOGGED = set()
 
 
 def _log_i8pv(msg: str) -> None:
-    """The int8 P.V path's own at-most-4-lines logger; the call still runs on the other SK1 objects, so this is
-    not `_log_once`'s "SK1 backend not used" line."""
-    global _I8PV_LOGGED
-    if _I8PV_LOGGED >= 4:
+    """The int8 P.V path's own logger, one line per distinct message; the call still runs on the other SK1 objects,
+    so this is not `_log_once`'s "SK1 backend not used" line."""
+    if msg in _I8PV_LOGGED or len(_I8PV_LOGGED) >= _LOG_CAP:
         return
-    _I8PV_LOGGED += 1
+    _I8PV_LOGGED.add(msg)
     try:
         sys.stderr.write("[sageattention] int8 P.V kernels not used (%s); using the other SK1 objects.\n" % msg)
         sys.stderr.flush()
@@ -584,7 +577,8 @@ def _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm, smooth_k
         return None, why
     # A failed load is cached as its message, never as the exception: re-raising one exception object on every
     # call would chain each call's frame (and its q/k/v) onto its traceback for the life of the process.
-    v = _I8PV.get(arch)
+    key = (arch, qq.get_device())
+    v = _I8PV.get(key)
     if isinstance(v, str):
         if strict:
             raise RuntimeError(v)
@@ -594,9 +588,9 @@ def _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm, smooth_k
             try:
                 v = i8pv.I8pv(arch)
             except Exception as e:                                  # noqa: BLE001
-                _I8PV[arch] = "the int8 P.V objects did not load: %s" % e
+                _I8PV[key] = "the int8 P.V objects did not load: %s" % e
                 raise
-            _I8PV[arch] = v
+            _I8PV[key] = v
         import torch
         B, H, N, D = qq.shape
         if contiguous_hnd:
@@ -719,9 +713,17 @@ def bf16_status() -> dict:
                             _BACKEND_BN_FAILED))
 
 
+#: Why the Triton prologue is unusable in this process (a failed import or compile), or `None`. Latched so a broken
+#: Triton costs one failure, not an import or compile attempt on every attention call.
+_TRITON_BROKEN = None
+
+
 def _check_triton_offsets(k, v, n_pad):
-    """The Triton prologues form 32-bit element offsets (the HIP prologue 64-bit), so a call whose K/V views or
-    quantised outputs reach past that range raises here and falls back instead of reading wrapped addresses."""
+    """The gate before every Triton prologue call. Raises (so the caller falls back) when Triton is latched broken,
+    or when the call's K/V views or quantised outputs reach past the 32-bit element offsets the Triton prologues
+    form (the HIP prologue's are 64-bit)."""
+    if _TRITON_BROKEN is not None:
+        raise RuntimeError(_TRITON_BROKEN)
     B, H, _, D = (int(x) for x in k.shape)
     ends = [sum((int(n) - 1) * int(s) for n, s in zip(t.shape, t.stride())) for t in (k, v)]
     if max(ends + [B * H * n_pad * D - 1]) > 2 ** 31 - 1:
@@ -743,7 +745,7 @@ def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth
         return "device"
     if q.device != k.device or q.device != v.device:
         return "device"
-    # the launches use the current device's stream and a code object loaded per arch, not per device
+    # the launches use the current device's stream, and the code objects are loaded on the current device
     if q.get_device() != torch.cuda.current_device():
         return "device"
     # fp16 and bf16 are both 16 bits wide, so a mixed q/k/v triple would be silently misread
@@ -753,6 +755,9 @@ def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth
         return "dtype"
     if not (q.dim() == 4 and k.dim() == 4 and v.dim() == 4):
         return "rank"
+    # a zero-sized B, H, N or D would launch a zero grid on null pointers
+    if min(q.shape) < 1 or min(k.shape) < 1 or min(v.shape) < 1:
+        return "empty"
     if tensor_layout == "NHD":
         qq, kk, vv = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     else:
@@ -803,6 +808,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
     call with the bf16 objects off is refused with `reason="dtype"`; `head_dim == 64` is refused
     with `bf16_d128_only`.
     """
+    global _TRITON_BROKEN
     reason = _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth_k,
                           smooth_v, attn_mask)
     if reason is not None:
@@ -952,8 +958,8 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                        if hp is not None else None)
                 if res is None:
                     _check_triton_offsets(kk, vv, n_pad)
-                    from . import quant_kv_v8t_b as QB
-                    res = QB.prologue_bf16_fused(k, v, n_pad=n_pad, smooth_k=bool(smooth_k))
+                    from . import quant_kv_v8t as QV
+                    res = QV.prologue_kv_fused(k, v, n_pad=n_pad, smooth_k=bool(smooth_k))
                 k8, sk, v8t, sv = res
                 out = torch.empty(BH, N, D, device=q.device, dtype=q.dtype)
             else:
@@ -1002,10 +1008,8 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
             if res is None:
                 _check_triton_offsets(kk, vv, n_pad)
                 from . import quant_kv_v8t as QV
-                _, _, k8, sk, v8t, sv = QV.prologue_fp8_fused(q, k, v, n_pad=n_pad,
-                                                              smooth_k=bool(smooth_k))
-            else:
-                k8, sk, v8t, sv = res
+                res = QV.prologue_kv_fused(k, v, n_pad=n_pad, smooth_k=bool(smooth_k))
+            k8, sk, v8t, sv = res
             out = torch.empty(BH, N, D, device=q.device, dtype=torch.float16)
         else:
             # reads K/V straight out of the strided view (no copy); Q is not quantised
@@ -1023,6 +1027,8 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 out = torch.empty(BH, N, D, device=q.device, dtype=torch.float16)
         sv_s = fold_v_scale(sv) if attn.with_s else None
     except Exception as e:                                          # noqa: BLE001
+        if _TRITON_BROKEN is None and (isinstance(e, ImportError) or type(e).__module__.split(".")[0] == "triton"):
+            _TRITON_BROKEN = "the Triton prologue is unavailable (%s: %s)" % (type(e).__name__, e)
         if strict or (want_i8 and not is_bf16 and i8_strict):
             raise
         if want_i8 and not is_bf16:

@@ -28,9 +28,9 @@ import torch
 import triton
 import triton.language as tl
 
-from quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
+from .quant_triton import EPS, SCALE_MAX, _cvt2d, _next_pow2
 
-__all__ = ["quant_kv_pad_v8t_i8", "prologue_i8_fused"]
+__all__ = ["quant_kv_pad_v8t_i8"]
 
 I8_MAX = 127.0
 
@@ -131,19 +131,3 @@ def quant_kv_pad_v8t_i8(k, v, n_pad=None, block_n=64, block_d=None, mean=None, n
     else:
         _quant_kv_pad_v8t_i8[grid](*args, BLOCK_N=block_n, BLOCK_D=bd, num_warps=4)
     return k8, sk, v8t, sv
-
-
-def prologue_i8_fused(q, k, v, n_pad=None, smooth_k=False, block_n=64, floor=1e-12):
-    """The int8 prologue.  Returns `(q8, sq, k8, sk, v8t, sv)`; `q8`/`sq` are unused by SK1 (the
-    kernel quantises Q itself) and are produced only so the return shape matches the shipped
-    prologue."""
-    from quant_triton import quant_rows_fp8, kseq_mean_fp8
-    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    q8, sq = quant_rows_fp8(q)
-    if smooth_k:
-        mu = kseq_mean_fp8(k)
-        k8, sk, v8t, sv = quant_kv_pad_v8t_i8(k, v, n_pad=n_pad, block_n=block_n,
-                                              mean=mu, n_seq=k.shape[2], floor=floor)
-    else:
-        k8, sk, v8t, sv = quant_kv_pad_v8t_i8(k, v, n_pad=n_pad, block_n=block_n, floor=floor)
-    return q8, sq, k8, sk, v8t, sv
