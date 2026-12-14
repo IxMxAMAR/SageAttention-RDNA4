@@ -2,18 +2,18 @@
 //
 //   kv_prologue_i8pv_stats1_{f16,bf16} grid (B*H), block 256: the K mean (from every `step`-th row; the caller picks
 //                                      ~1024 rows), the V mean and the per-channel V scale s_d = max|v - vmean| / 127
-//                                      (from every row); sets the call flag (head 0's SV[128 + 2 nt]) to 1; and
+//                                      (from every row); sets the call flag (head 0's SV[HD + 2 nt]) to 1; and
 //                                      the head's rotation flag SV[129 + 2 nt]: 1 when K's largest channel range (over
 //                                      the same sampled rows) is under 16x the median one. Heads with one dominant K
 //                                      channel lose accuracy to the rotation (Q's matching channel is large too).
-//                                      K is quantised after a 128-point Hadamard rotation on flagged heads.
+//                                      K is quantised after an HD-point Hadamard rotation on flagged heads.
 //   kv_prologue_i8pv_quant_{f16,bf16}  grid (N_pad/64, B*H), block 256: one 64-key tile per block.
 //       K: k - kmean, per-token amax. A 16-key group's scale is the group max; the tile takes group scales if every
 //          live key's amax is >= TAU * its group max (a group scale then costs any key at most log2(1/TAU) bits),
-//          else per-token scales. SK holds each key's scale either way; the tile flag goes to SV[bh, 128 + tile]
+//          else per-token scales. SK holds each key's scale either way; the tile flag goes to SV[bh, HD + tile]
 //          and a per-token tile clears the call flag. K8 = rne(k / scale), clamped to int8.
-//       V: (v - vmean) / s_d, the tile's amax f_j = max / 127 (floored at 1e-4) to SV[bh, 128 + nt + tile],
-//          V8T = rint(... / f_j) clamped to [-127, 127], stored transposed (BH, 128, N_pad).
+//       V: (v - vmean) / s_d, the tile's amax f_j = max / 127 (floored at 1e-4) to SV[bh, HD + nt + tile],
+//          V8T = rint(... / f_j) clamped to [-127, 127], stored transposed (BH, HD, N_pad). HD is the head dim, 128 or 64.
 //
 // K and V may be any view with unit stride along the head dim (strided HND, NHD, fused QKV); padding rows get
 // K8 = 0, SK = 1, V8T = 0. SV must hold N_pad >= 130 + 2 nt floats per head (true for N >= 129).
@@ -27,8 +27,20 @@ typedef _Float16       f16;
 
 #define BN   64        // keys per quant block
 #define NT   256       // quant threads per block: 64 rows x 4 lanes
-#define HD   128
-#define VROW 132       // LDS row stride of the byte tile that is transposed for V8T
+// KVP_HD is the head dim: 128 here, 64 in kv_prologue_i8pv_d64.hip, which defines it and includes this file.
+#ifndef KVP_HD
+#define KVP_HD 128
+#endif
+#define HD   KVP_HD
+#define VROW (HD + 4)       // LDS row stride of the byte tile that is transposed for V8T
+#define KPL  (HD / 4)       // quant: values per lane (a row is 4 lanes)
+#define SXN  (HD / 8)       // stats1: lanes per row, 8 channels each
+#define SYN  (256 / SXN)    // stats1: rows in flight
+#if HD == 128
+#define HSCALE 0.08838834764831845f   // 1 / sqrt(128)
+#else
+#define HSCALE 0.125f                 // 1 / sqrt(64)
+#endif
 
 // max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
 // and a NaN's bits sort above +inf. Equal to fmaxf on every finite input.
@@ -73,9 +85,9 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
                                             float* __restrict__ VMEAN, float* __restrict__ SV, long long N, long long N_pad,
                                             long long H, long long step, long long k_sb, long long k_sh, long long k_sr,
                                             long long v_sb, long long v_sh, long long v_sr) {
-  __shared__ double rk[16][HD], rv[16][HD];
-  __shared__ float rmx[16][HD], rmn[16][HD];
-  const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+  __shared__ double rk[SYN][HD], rv[SYN][HD];
+  __shared__ float rmx[SYN][HD], rmn[SYN][HD];
+  const int tx = threadIdx.x % SXN, ty = threadIdx.x / SXN;
   const int bh = blockIdx.x;
   const int b = (int)(bh / H);
   const int h = (int)(bh - (long long)b * H);
@@ -90,7 +102,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
   }
   // V: every row (its channel max sets the V scale, and a missed outlier would cost its tile 5 bits).
   // K: every `step`-th row; any K mean is exact for attention, so a sample only changes the K ranges.
-  for (long long n = ty; n < N; n += 16) {
+  for (long long n = ty; n < N; n += SYN) {
     float vx[8];
     load8<T>(V + vb_ + n * v_sr, vx);
     #pragma unroll
@@ -100,7 +112,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
       mn[t] = fminf(mn[t], vx[t]);
     }
   }
-  for (long long n = ty * step; n < N; n += 16 * step) {
+  for (long long n = ty * step; n < N; n += SYN * step) {
     float kx[8];
     load8<T>(K + kb + n * k_sr, kx);
     #pragma unroll
@@ -122,7 +134,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
     const int d = threadIdx.x;
     double sk_ = 0.0, sv_ = 0.0;
     float m1 = -INFINITY, m0 = INFINITY;
-    for (int i = 0; i < 16; i++) { sk_ += rk[i][d]; sv_ += rv[i][d]; m1 = fmaxf(m1, rmx[i][d]); m0 = fminf(m0, rmn[i][d]); }
+    for (int i = 0; i < SYN; i++) { sk_ += rk[i][d]; sv_ += rv[i][d]; m1 = fmaxf(m1, rmx[i][d]); m0 = fminf(m0, rmn[i][d]); }
     KMEAN[(long long)bh * HD + d] = (float)(sk_ / (double)((N - 1) / step + 1));
     const float mu = (float)(sv_ / (double)N);
     VMEAN[(long long)bh * HD + d] = mu;
@@ -141,7 +153,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
   if (threadIdx.x < HD) {
     const int d = threadIdx.x;
     float m1 = -INFINITY, m0 = INFINITY;
-    for (int i = 0; i < 16; i++) { m1 = fmaxf(m1, rmx[i][d]); m0 = fminf(m0, rmn[i][d]); }
+    for (int i = 0; i < SYN; i++) { m1 = fmaxf(m1, rmx[i][d]); m0 = fminf(m0, rmn[i][d]); }
     krg[d] = m1 - m0;
     if (d == 0) kmed = 0.f;   // stays 0 (no rotation) if non-finite K leaves no element at the middle rank
   }
@@ -198,9 +210,9 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   const long long nt = N_pad / BN;
 
   // ---- K ----
-  float kv[32];
+  float kv[KPL];
   #pragma unroll
-  for (int j = 0; j < 4; j++) {
+  for (int j = 0; j < KPL / 8; j++) {
     float tmp[8];
     #pragma unroll
     for (int t = 0; t < 8; t++) tmp[t] = 0.0f;
@@ -210,7 +222,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
   if (SUB_MEAN) {
     #pragma unroll
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < KPL / 8; j++) {
       #pragma unroll
       for (int t = 0; t < 8; t++) {
         const long long col = (long long)j * 32 + q * 8 + t;
@@ -219,12 +231,12 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
     }
   }
   if (SV[(long long)bh * N_pad + HD + 2 * nt + 1] != 0.0f) {
-    // the orthonormal 128-point Hadamard rotation of k - kmean (the attention kernel rotates this head's Q the same
+    // the orthonormal HD-point Hadamard rotation of k - kmean (the attention kernel rotates this head's Q the same
     // way). A thread holds dims 32 j + 8 q + t: the t and j bits rotate in registers, the q bits across the row's lanes.
     #pragma unroll
-    for (int s = 1; s < 32; s <<= 1)
+    for (int s = 1; s < KPL; s <<= 1)
       #pragma unroll
-      for (int i = 0; i < 32; i++)
+      for (int i = 0; i < KPL; i++)
         if (!(i & s)) {
           const float a = kv[i], c = kv[i + s];
           kv[i] = a + c;
@@ -233,23 +245,23 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
     #pragma unroll
     for (int m = 1; m < 4; m <<= 1)
       #pragma unroll
-      for (int i = 0; i < 32; i++) {
+      for (int i = 0; i < KPL; i++) {
         const float o = __shfl_xor(kv[i], m, 32);
         kv[i] = (q & m) ? o - kv[i] : kv[i] + o;
       }
     #pragma unroll
-    for (int i = 0; i < 32; i++) kv[i] *= 0.08838834764831845f;
+    for (int i = 0; i < KPL; i++) kv[i] *= HSCALE;
   }
   float kmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < 32; t++) kmax = max_keep_nan(kmax, fabsf(kv[t]));
+  for (int t = 0; t < KPL; t++) kmax = max_keep_nan(kmax, fabsf(kv[t]));
   kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 1));
   kmax = max_keep_nan(kmax, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, kmax, 2));
   const float krow = kmax;
   // A non-finite key makes every output row of its head non-finite under SDPA. The int8 P bytes cannot carry
   // that, so the head's per-channel V scale, which every output element is multiplied by, does.
   if (live && !__builtin_isfinite(krow)) {
-    for (int t = 0; t < 32; t++) SV[(long long)bh * N_pad + q * 32 + t] = __builtin_nanf("");
+    for (int t = 0; t < KPL; t++) SV[(long long)bh * N_pad + q * KPL + t] = __builtin_nanf("");
   }
   // the 16-key group: a wave32 holds 8 rows (4 lanes each), so a group is two waves
   kmax = fmaxf(kmax, __shfl_xor(kmax, 4, 32));
@@ -271,7 +283,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   float sk = fmaxf(__fdiv_rn(kmax, 127.0f), FLOOR);
   if (q == 0) SK[(long long)bh * N_pad + n] = live ? sk : 1.0f;
   #pragma unroll
-  for (int j = 0; j < 4; j++) {
+  for (int j = 0; j < KPL / 8; j++) {
     u8* dst = (u8*)kdst_row + (long long)j * 32 + q * 8;
     u64 w = 0;
     #pragma unroll
@@ -280,9 +292,9 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
 
   // ---- V ----
-  float vv[32];
+  float vv[KPL];
   #pragma unroll
-  for (int j = 0; j < 4; j++) {
+  for (int j = 0; j < KPL / 8; j++) {
     float tmp[8];
     #pragma unroll
     for (int t = 0; t < 8; t++) tmp[t] = 0.0f;
@@ -296,7 +308,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
   float vmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < 32; t++) vmax = fmaxf(vmax, fabsf(vv[t]));
+  for (int t = 0; t < KPL; t++) vmax = fmaxf(vmax, fabsf(vv[t]));
   #pragma unroll
   for (int m = 1; m < 32; m <<= 1) vmax = fmaxf(vmax, __shfl_xor(vmax, m, 32));
   if ((tid & 31) == 0) wred[tid >> 5] = vmax;
@@ -308,7 +320,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   if (tid == 0) SV[(long long)bh * N_pad + HD + nt + blockIdx.x] = fb;
 
   #pragma unroll
-  for (int j = 0; j < 4; j++) {
+  for (int j = 0; j < KPL / 8; j++) {
     #pragma unroll
     for (int t = 0; t < 8; t++) {
       float x = rintf(__fdiv_rn(vv[j * 8 + t], fb));
@@ -318,6 +330,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
   __syncthreads();
   {
+#if HD == 128
     const int d    = tid >> 1;
     const int half = tid & 1;
     const int n0   = half * 32;
@@ -327,6 +340,16 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
     u8* dst = V8T + (long long)bh * HD * N_pad + (long long)d * N_pad + (long long)blockIdx.x * BN + n0;
     *(uint4*)(dst)      = *(uint4*)(tmp);
     *(uint4*)(dst + 16) = *(uint4*)(tmp + 16);
+#else
+    // four threads per channel, 16 keys each
+    const int d  = tid >> 2;
+    const int n0 = (tid & 3) * 16;
+    u8 tmp[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) tmp[t] = vb[(n0 + t) * VROW + d];
+    u8* dst = V8T + (long long)bh * HD * N_pad + (long long)d * N_pad + (long long)blockIdx.x * BN + n0;
+    *(uint4*)(dst) = *(uint4*)(tmp);
+#endif
   }
 }
 

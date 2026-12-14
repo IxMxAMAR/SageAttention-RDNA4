@@ -1,4 +1,4 @@
-// int8 Q.K and int8 P.V attention, head_dim 128, for RDNA4. Shared body of the eight attn_i8pv_* objects; each
+// int8 Q.K and int8 P.V attention, head_dim 128 or 64, for RDNA4. Shared body of the attn_i8pv_* objects; each
 // .hip file sets three macros and includes this:
 //
 //   I8PV_MIX      0: serves a call whose every tile kv_prologue_i8pv gave group scales (every 16-key group kept each
@@ -11,10 +11,10 @@
 //   I8PV_BF16     1: bf16 Q and O; 0: fp16.
 //   I8PV_NAME     symbol prefix: I8PV_NAME_fwd and I8PV_NAME_fwd_causal.
 //
-// Inputs (from kv_prologue_i8pv): K8 (BH, N_pad, 128) int8 after the K mean, SK (BH, N_pad) its per-key scale;
-// V8T (BH, 128, N_pad) int8 of (v - vmean) / s_d / f_j, VMEAN (BH, 128); SV (BH, N_pad) holds s_d at [0, 128),
-// the tile flags at [128, 128 + nt), f_j at [128 + nt, 128 + 2 nt), the head's rotation flag at 129 + 2 nt and, in
-// head 0's row only, the call flag (every tile of the call took group scales) at 128 + 2 nt.
+// Inputs (from kv_prologue_i8pv[_d64]), with HD the head dim: K8 (BH, N_pad, HD) int8 after the K mean, SK (BH, N_pad)
+// its per-key scale; V8T (BH, HD, N_pad) int8 of (v - vmean) / s_d / f_j, VMEAN (BH, HD); SV (BH, N_pad) holds s_d at
+// [0, HD), the tile flags at [HD, HD + nt), f_j at [HD + nt, HD + 2 nt), the head's rotation flag at HD + 1 + 2 nt
+// and, in head 0's row only, the call flag (every tile of the call took group scales) at HD + 2 nt.
 // Q is quantised to int8 per token here. sm_scale must be positive (the max of scaled scores is taken as the
 // scaled max). Q and O have Nq rows, K and V Nk keys (N_pad = Nk rounded up to 64); the causal kernel needs
 // Nq == Nk.
@@ -44,8 +44,18 @@ typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 
 #define BM 128
 #define BN 64
-#define HD 128
-#define KSTRIDE 152
+// I8PV_HD is the head dim: 128, or 64 in the attn_i8pv_*_d64 objects, whose .hip files define it.
+#ifndef I8PV_HD
+#define I8PV_HD 128
+#endif
+#define HD I8PV_HD
+#define DT (HD / 16)        // 16-channel WMMA steps per row
+#define KSTRIDE (HD + 24)
+#if HD == 128
+#define HSCALE 0.08838834764831845f   // 1 / sqrt(128)
+#else
+#define HSCALE 0.125f                 // 1 / sqrt(64)
+#endif
 #define VSTRIDE 72
 #define I8_MAX 127.0f
 #define LOG2E 1.4426950408889634f
@@ -98,14 +108,14 @@ __device__ __forceinline__ i32x8 wmma_i8u8(i32x2 a, i32x2 b, i32x8 c) {
 
 template <bool B> struct btag { static constexpr bool v = B; };
 
-// The orthonormal 128-point Hadamard rotation of one Q row, for heads whose K the prologue rotated the same way
-// (Q.K is unchanged; the rotation spreads K's channel outliers over all 128 dims before int8). A lane holds dims
+// The orthonormal HD-point Hadamard rotation of one Q row, for heads whose K the prologue rotated the same way
+// (Q.K is unchanged; the rotation spreads K's channel outliers over all HD dims before int8). A lane holds dims
 // 16 dt + 8 lh + e: the e and dt bits rotate in registers, the lh bit with the lane 16 away.
-__device__ __forceinline__ void hadamard_q(float (&qv)[8][8], int lh) {
+__device__ __forceinline__ void hadamard_q(float (&qv)[DT][8], int lh) {
 #pragma unroll
   for (int s = 1; s < 8; s <<= 1)
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt)
+    for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (!(e & s)) {
@@ -114,9 +124,9 @@ __device__ __forceinline__ void hadamard_q(float (&qv)[8][8], int lh) {
           qv[dt][e + s] = a - b;
         }
 #pragma unroll
-  for (int s = 1; s < 8; s <<= 1)
+  for (int s = 1; s < DT; s <<= 1)
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt)
+    for (int dt = 0; dt < DT; ++dt)
       if (!(dt & s))
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -125,11 +135,11 @@ __device__ __forceinline__ void hadamard_q(float (&qv)[8][8], int lh) {
           qv[dt + s][e] = a - b;
         }
 #pragma unroll
-  for (int dt = 0; dt < 8; ++dt)
+  for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const float o = __shfl_xor(qv[dt][e], 16, 32);
-      qv[dt][e] = (lh ? o - qv[dt][e] : qv[dt][e] + o) * 0.08838834764831845f;
+      qv[dt][e] = (lh ? o - qv[dt][e] : qv[dt][e] + o) * HSCALE;
     }
 }
 
@@ -168,15 +178,15 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #endif
 
   // ---- Q: raw 16-bit -> int8, one scale per token ----
-  qo8_t qh[8];
-  float qv[8][8];
+  qo8_t qh[DT];
+  float qv[DT][8];
 #if I8PV_STRIDED
   const qo_t* qp = Q + qbase + (size_t)qrow * (size_t)q_rstride + 8 * lh;
 #else
   const qo_t* qp = Q + (bh * Nq + qrow) * HD + 8 * lh;
 #endif
 #pragma unroll
-  for (int dt = 0; dt < 8; ++dt) {
+  for (int dt = 0; dt < DT; ++dt) {
     if (qrow < Nq) {
       qh[dt] = *(const qo8_t*)(qp + 16 * dt);
     } else {
@@ -189,16 +199,16 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   if (SV[bh * N_pad + HD + 2 * n_tiles + 1] != 0.f) hadamard_q(qv, lh);
   float amax = 0.f;
 #pragma unroll
-  for (int dt = 0; dt < 8; ++dt)
+  for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) amax = max_keep_nan(amax, fabsf(qv[dt][e]));
   amax = max_keep_nan(amax, __shfl_xor(amax, 16, 32));
   amax = max_keep_nan(amax, 1e-12f);
   const float qinv = I8_MAX / amax;
   const float c_q = sm_scale * LOG2E * (amax / I8_MAX);
-  i32x2 qf[8];
+  i32x2 qf[DT];
 #pragma unroll
-  for (int dt = 0; dt < 8; ++dt) {
+  for (int dt = 0; dt < DT; ++dt) {
     float v[8];
 #pragma unroll
     for (int e = 0; e < 8; ++e) v[e] = clamp127(rintf(qv[dt][e] * qinv));
@@ -207,6 +217,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 
   // ---- K / V tile -> LDS (one buffer: barrier, load, barrier, compute) ----
   auto stage = [&](int j) {
+#if HD == 128
     const uint8_t* kp = K8 + (bh * N_pad + (size_t)j * BN + (tid >> 2)) * HD + (tid & 3) * 32;
     const u32x4 kr0 = *(const u32x4*)kp, kr1 = *(const u32x4*)(kp + 16);
     const uint8_t* vp = V8T + (bh * HD + (tid >> 1)) * N_pad + (size_t)j * BN + (tid & 1) * 32;
@@ -221,13 +232,26 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     *(u32x2*)(vd + 8) = vr0.zw;
     *(u32x2*)(vd + 16) = vr1.xy;
     *(u32x2*)(vd + 24) = vr1.zw;
+#else
+    // 64 keys x 64 bytes of K and 64 channels x 64 keys of V: 16 bytes of each per thread
+    const uint8_t* kp = K8 + (bh * N_pad + (size_t)j * BN + (tid >> 2)) * HD + (tid & 3) * 16;
+    const u32x4 kr = *(const u32x4*)kp;
+    const uint8_t* vp = V8T + (bh * HD + (tid >> 2)) * N_pad + (size_t)j * BN + (tid & 3) * 16;
+    const u32x4 vr = *(const u32x4*)vp;
+    uint8_t* kd = &sK[(tid >> 2) * KSTRIDE + (tid & 3) * 16];
+    *(u32x2*)(kd + 0) = kr.xy;
+    *(u32x2*)(kd + 8) = kr.zw;
+    uint8_t* vd = &sV[(tid >> 2) * VSTRIDE + (tid & 3) * 16];
+    *(u32x2*)(vd + 0) = vr.xy;
+    *(u32x2*)(vd + 8) = vr.zw;
+#endif
     if (tid < 16)
       *(f32x4*)&sS[4 * tid] = *(const f32x4*)(SK + bh * N_pad + (size_t)j * BN + 4 * tid);
   };
 
-  f32x8 acc[8];
+  f32x8 acc[DT];
 #pragma unroll
-  for (int nt = 0; nt < 8; ++nt)
+  for (int nt = 0; nt < DT; ++nt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[nt][e] = 0.f;
   // A non-finite Q row has a NaN or infinite c_q. Its row sum starts as NaN, so the row comes out NaN as under SDPA
@@ -282,7 +306,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
         for (int e = 0; e < 8; ++e) sci[st][kk][e] = (grp || dyn) ? MAGIC_I : 0;
 #pragma unroll
-      for (int dt = 0; dt < 8; ++dt)
+      for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
           const i32x2 a = *(const i32x2*)(kb + (st * 32 + kk * 16) * KSTRIDE + dt * 16);
@@ -357,7 +381,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       l_i *= g;
       bias_i *= g;
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt)
+      for (int nt = 0; nt < DT; ++nt)
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[nt][e] *= g;
     }
@@ -404,7 +428,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 
     // ---- phase 3: P.V in int32 per 16 channels (seeded), folded into the fp32 output ----
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < DT; ++nt) {
       i32x8 t = {MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I};
 #pragma unroll
       for (int st = 0; st < 2; ++st)
@@ -420,7 +444,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     // cancel the accumulated seed every 8 tiles, so it cannot grow with N
     if ((j & 7) == 7) {
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt)
+      for (int nt = 0; nt < DT; ++nt)
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[nt][e] -= bias_i;
       bias_i = 0.f;
@@ -438,13 +462,13 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 
   // ---- epilogue ----
 #pragma unroll
-  for (int nt = 0; nt < 8; ++nt)
+  for (int nt = 0; nt < DT; ++nt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[nt][e] -= bias_i;
   const float inv = l_i != 0.f ? 1.0f / l_i : 0.f;  // l_i >= 0, or NaN
   if (qrow < Nq) {
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < DT; ++nt) {
       const int d0 = nt * 16 + 8 * lh;
       const f32x4 s0 = *(const f32x4*)(SV + bh * N_pad + d0), s1 = *(const f32x4*)(SV + bh * N_pad + d0 + 4);
       const float vsv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};

@@ -158,12 +158,12 @@ else:
 #: `sageattention/sk1_backend/__init__.py`, in one place, and keeps the lazy
 #: `from .sk1_backend import try_sk1_t1` (with its `except ImportError` fallback) intact, which a
 #: module-level import here would break. The default is on, so an unset env serves a bf16 call with
-#: the bf16 objects. `head_dim == 64` is a clean refusal (`bf16_d128_only`): both bf16 objects are
-#: D=128.
+#: the bf16 objects. A `head_dim == 64` call the int8 P.V objects do not take is a clean refusal
+#: (`bf16_d128_only`): both bf16 fp8 objects are D=128.
 
-#: Short calls go to PyTorch's SDPA. Below 2^31 multiply-adds per call (B*H*Nq*Nk*D) it takes less time on gfx12
-#: than any int8 path here, whose quantization and launches cost more than the attention itself, and it is exact
-#: (F185). `SAGEATTN_SDPA_SHORT=0` keeps those calls on the int8 paths.
+#: Short calls go to PyTorch's SDPA. Below 2^31 multiply-adds per call (B*H*Nq*Nk*D), 2^32 at head_dim 64, it takes
+#: less time on gfx12 than any int8 path here, whose quantization and launches cost more than the attention itself,
+#: and it is exact (F185, F189). `SAGEATTN_SDPA_SHORT=0` keeps those calls on the int8 paths.
 SDPA_SHORT = os.environ.get("SAGEATTN_SDPA_SHORT", "").strip().lower() not in ("0", "false", "no", "off")
 
 from typing import Any, List, Literal, Optional, Tuple, Union
@@ -1118,8 +1118,8 @@ def sageattn(
     - ``num_qo_heads`` must be divisible by ``num_kv_heads``.
     - The tensors `q`, `k`, and `v` must have the dtype ``torch.float16`` or ``torch.bfloat16``
     - All tensors must be on the same cuda device.
-    - On gfx12, a call below 2^31 multiply-adds (B*H*Nq*Nk*D) without ``return_lse`` runs PyTorch's SDPA, which is
-      faster there and exact; ``SAGEATTN_SDPA_SHORT=0`` keeps it on the int8 paths.
+    - On gfx12, a call below 2^31 multiply-adds (B*H*Nq*Nk*D; 2^32 at head_dim 64) without ``return_lse`` runs
+      PyTorch's SDPA, which is faster there and exact; ``SAGEATTN_SDPA_SHORT=0`` keeps it on the int8 paths.
 
     sk1_backend : Optional[bool]
         Control the **prebuilt SK1 backend** on the gfx12 path.  Default: ``None``, which reads the
@@ -1203,7 +1203,8 @@ def sageattn(
         if SDPA_SHORT and sdpa_ok and q.dtype in (torch.float16, torch.bfloat16):
             hd = 1 if tensor_layout == "HND" else 2
             nq, nk = q.size(3 - hd), k.size(3 - hd)
-            if q.size(0) * q.size(hd) * nq * nk * q.size(3) < 2 ** 31 and not (is_causal and nq != nk):
+            bar = 2 ** 32 if q.size(3) == 64 else 2 ** 31
+            if q.size(0) * q.size(hd) * nq * nk * q.size(3) < bar and not (is_causal and nq != nk):
                 return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
         fast_path_keys = {"value_dtype", "smooth_k", "qk_quant_gran", "pv_accum_dtype", "smooth_v"}
         # ------------------------------------------------------------------ prebuilt SK1

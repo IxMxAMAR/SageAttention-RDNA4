@@ -9,9 +9,9 @@ seeded Q.K on interior tiles); the `mix` object serves any other call, each inte
 names. The one the call flag does not pick returns at once, so the call runs as one launch: two launches that
 split a call's heads leave two partly idle tails.
 
-Contract: fp16 or bf16, head_dim 128, sm_scale > 0, q a logical (B, H, Nq, D) view and k/v (B, H, Nk, D) views
-that `strided_view_reason` accepts, N_pad >= 130 + 2 * N_pad / 64 for N_pad = Nk rounded up to 64 (Nk >= 129), and
-Nq == Nk for a causal call. Nq may be anything from 1.
+Contract: fp16 or bf16, head_dim 128 or 64 (the `_d64` objects), sm_scale > 0, q a logical (B, H, Nq, D) view and
+k/v (B, H, Nk, D) views that `strided_view_reason` accepts, N_pad >= D + 2 + 2 * N_pad / 64 for N_pad = Nk rounded up
+to 64 (Nk >= 129 at head_dim 128, Nk >= 65 at 64), and Nq == Nk for a causal call. Nq may be anything from 1.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import torch
 from .sk1_loader import HipRuntime, _strided_triple, torch_stream
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HD = 128
+SUFFIX = {128: "", 64: "_d64"}   # object names per head dim
 BN = 64
 TAU = 0.25
 K_ROWS = 1024       # rows the K mean is taken from (all of them up to this length)
@@ -39,39 +39,56 @@ def refusal(q, k, sm_scale):
     the caller's envelope), else the reason."""
     if q.dtype not in TAGS:
         return "i8pv_dtype"
-    if q.size(-1) != HD:
+    if q.size(-1) not in SUFFIX:
         return "i8pv_head_dim"
     if not sm_scale > 0:
         return "i8pv_scale"
     n_pad = (int(k.size(2)) + BN - 1) // BN * BN
-    if n_pad < HD + 2 * (n_pad // BN) + 2:
+    if n_pad < q.size(-1) + 2 * (n_pad // BN) + 2:
         return "i8pv_short"
     return None
 
 
 class I8pv:
-    """The objects for one arch; each (dtype, strided) pair loads on its first call."""
+    """The objects for one arch. The head_dim 128 prologue loads with it; the head_dim 64 one and each
+    (dtype, layout, head dim) pair of attention objects load on their first call."""
 
     def __init__(self, arch):
         self.arch = arch
         self.rt = HipRuntime()
-        mod = self.rt.load_module(object_path("kv_prologue_i8pv", arch))
-        self.f_stats = {dt: self.rt.get_function(mod, "kv_prologue_i8pv_stats1_" + t) for dt, t in TAGS.items()}
-        self.f_quant = {dt: self.rt.get_function(mod, "kv_prologue_i8pv_quant_" + t) for dt, t in TAGS.items()}
+        self._pro = {}
         self._fns = {}
         self._keep = None
         self._keep_pro = None
+        self.prologue_functions(128)
 
-    def functions(self, dtype, strided):
-        """((grp_fwd, grp_fwd_causal), (mix_fwd, mix_fwd_causal)) for one dtype and layout."""
-        key = (dtype, strided)
+    def prologue_functions(self, hd):
+        """(stats1 by dtype, quant by dtype) for one head dim."""
+        fns = self._pro.get(hd)
+        if fns is None:
+            try:
+                mod = self.rt.load_module(object_path("kv_prologue_i8pv" + SUFFIX[hd], self.arch))
+                fns = ({dt: self.rt.get_function(mod, "kv_prologue_i8pv_stats1_" + t) for dt, t in TAGS.items()},
+                       {dt: self.rt.get_function(mod, "kv_prologue_i8pv_quant_" + t) for dt, t in TAGS.items()})
+            except Exception as e:                                  # noqa: BLE001
+                if hd == 128:
+                    raise
+                fns = "the head_dim %d int8 P.V prologue did not load: %s" % (hd, e)
+            self._pro[hd] = fns
+        if isinstance(fns, str):
+            raise RuntimeError(fns)
+        return fns
+
+    def functions(self, dtype, strided, hd=128):
+        """((grp_fwd, grp_fwd_causal), (mix_fwd, mix_fwd_causal)) for one dtype, layout and head dim."""
+        key = (dtype, strided, hd)
         fns = self._fns.get(key)
         if fns is None:
             # a failure is cached as its message: retrying would reload (and leak) the object that did load
             try:
                 pair = []
                 for kind in ("grp", "mix"):
-                    name = "attn_i8pv_%s_%s%s" % (kind, TAGS[dtype], "_strided" if strided else "")
+                    name = "attn_i8pv_%s_%s%s%s" % (kind, TAGS[dtype], "_strided" if strided else "", SUFFIX[hd])
                     mod = self.rt.load_module(object_path(name, self.arch))
                     pair.append((self.rt.get_function(mod, name + "_fwd"),
                                  self.rt.get_function(mod, name + "_fwd_causal")))
@@ -103,8 +120,9 @@ class I8pv:
         a3 = [P(k.data_ptr()), P(v.data_ptr()), P(k8.data_ptr()), P(sk.data_ptr()), P(v8t.data_ptr()),
               P(sv.data_ptr()), P(kmean.data_ptr()), P(vmean.data_ptr()), I64(N), I64(n_pad), I64(H)] + strides + \
             [ctypes.c_float(1e-12), ctypes.c_int(1 if smooth_k else 0), ctypes.c_float(TAU)]
-        launches = [self.rt.launch(self.f_stats[k.dtype], (BH, 1, 1), (256, 1, 1), 0, st, a1),
-                    self.rt.launch(self.f_quant[k.dtype], (n_pad // BN, BH, 1), (256, 1, 1), 0, st, a3)]
+        f_stats, f_quant = self.prologue_functions(D)
+        launches = [self.rt.launch(f_stats[k.dtype], (BH, 1, 1), (256, 1, 1), 0, st, a1),
+                    self.rt.launch(f_quant[k.dtype], (n_pad // BN, BH, 1), (256, 1, 1), 0, st, a3)]
         self._keep_pro = (a1, a3, launches)
         return k8, sk, v8t, sv, vmean, n_pad
 
@@ -115,7 +133,7 @@ class I8pv:
         `out` is written in place. Both objects take the same arguments, so they are built once."""
         B, H, Nq, D = (int(x) for x in qq.shape)
         Nk = int(kk.size(2))
-        fns = self.functions(qq.dtype, not contiguous_hnd)   # load (or fail) before any prologue work
+        fns = self.functions(qq.dtype, not contiguous_hnd, D)   # load (or fail) before any prologue work
         st = torch_stream()
         k8, sk, v8t, sv, vmean, n_pad = self.prologue(kk, vv, smooth_k, st)
         P, I = ctypes.c_void_p, ctypes.c_int

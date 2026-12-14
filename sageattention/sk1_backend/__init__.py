@@ -15,10 +15,12 @@ self-contained `elf64-amdgpu` file with no C++ imports, so the `c10` ABI mismatc
 * `attn_fp8qk_bf16` / `attn_fp8qk_bf16_strided`: the fp8 kernels with a bf16 Q/O element type.
   bf16, head_dim 128, used by default for bf16 input.
 * `kv_prologue`: the HIP KV prologue (`kernels/hip/kv_prologue.hip`), used by default.
-* `attn_i8pv_*` + `kv_prologue_i8pv` (`i8pv.py`): int8 Q.K and int8 P.V, fp16 and bf16, head_dim 128, every
-  layout above, causal or not. Used first by default; a call it does not take goes to the objects above.
+* `attn_i8pv_*` + `kv_prologue_i8pv` (`i8pv.py`): int8 Q.K and int8 P.V, fp16 and bf16, every layout above,
+  causal or not; the `_d64` objects are the same kernels at head_dim 64. Used first by default; a call they do
+  not take goes to the objects above.
 
-No object serves head_dim 64: those calls fall back to the shipped path.
+The objects above the int8 P.V ones are head_dim 128 only: a head_dim 64 call the int8 P.V objects do not take
+falls back to the shipped path.
 
 The backend is used only when the device arch is `gfx1201` (or `gfx1200` with
 `SAGEATTN_SK1_GFX1200=1`), a HIP runtime resolves, the code object loads, and the call is inside
@@ -36,8 +38,8 @@ Environment variables (read once, at import):
   normally. `0` sends bf16 calls to the shipped path (reason `"dtype"`). `1` is strict.
 * `SAGEATTN_SK1_PROLOGUE`: unset or `hip` quantises K and V with the HIP prologue, falling back to
   the Triton prologue for a call it cannot serve. `triton` uses the Triton prologue only.
-* `SAGEATTN_SK1_I8PV`: unset serves fp16/bf16 head_dim-128 calls with a positive scale and N >= 129 with the
-  int8 P.V objects and falls back to the objects above for anything else or on a failure. `0` turns them off.
+* `SAGEATTN_SK1_I8PV`: unset serves fp16/bf16 calls at head_dim 128 (N >= 129) or 64 (N >= 65) with a positive
+  scale with the int8 P.V objects and falls back to the objects above for anything else or on a failure. `0` turns them off.
   `1` is strict: a call they cannot serve raises.
 * `SAGEATTN_SK1_GFX1200=1`: lets a gfx1200 device use the `*.gfx1200.hsaco` objects (the same
   kernels built with `--offload-arch=gfx1200`). Unset, a gfx1200 device is refused (reason
@@ -206,7 +208,7 @@ SUPPORTED_ARCHS = ("gfx1201", "gfx1200")
 #: The exact envelope `try_sk1_t1` serves; anything else returns `None` (caller falls back).
 #: `contiguous` means "contiguous in its own layout, or a physically-NHD view"
 #: (`sk1_loader._strided_triple`). A bf16 call needs `SK1_BF16`, else it falls back with reason
-#: `"dtype"`. `head_dim` 64 is inside the envelope but no D=64 object is shipped, so it falls back.
+#: `"dtype"`. `head_dim` 64 is served by the int8 P.V objects only.
 ENVELOPE = dict(
     layout=("HND", "NHD"),
     dtype=("fp16", "bf16"),
@@ -386,7 +388,10 @@ def gfx1200_status() -> dict:
         return out
     names = ("attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
              "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
-             "kv_prologue_i8pv", "attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16",
+             "kv_prologue_i8pv", "attn_i8pv_grp_f16_d64", "attn_i8pv_grp_f16_strided_d64", "attn_i8pv_grp_bf16_d64",
+             "attn_i8pv_grp_bf16_strided_d64", "attn_i8pv_mix_f16_d64", "attn_i8pv_mix_f16_strided_d64",
+             "attn_i8pv_mix_bf16_d64", "attn_i8pv_mix_bf16_strided_d64", "kv_prologue_i8pv_d64",
+             "attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16",
              "attn_fp8qk_bf16_strided", "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
     return dict(switch=bool(SK1_GFX1200), default_on=bool(SK1_GFX1200_DEFAULT_ON),
                 archs=list(SK1_GFX1200_ARCHS), supported_archs=list(SUPPORTED_ARCHS),
@@ -851,6 +856,21 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 "are switched off; set SAGEATTN_SK1_BF16=1")
         _log_once("bf16 input but the bf16 objects are switched off")
         return None, "dtype"
+    # The int8 P.V objects first (head_dim 128 and 64); a call they do not take continues to the objects below,
+    # which are head_dim 128 only. An fp16 call with int8 off (`int8=False` / `SAGEATTN_SK1_INT8=0`) asked for the
+    # fp8 Q.K objects, so it skips them.
+    want_v = bool(SK1_I8PV) if i8pv is None else bool(i8pv)
+    v_strict = SK1_I8PV_STRICT if i8pv is None else bool(i8pv)
+    int8_on = bool(SK1_INT8) if int8 is None else bool(int8)
+    if want_v and v_strict and not (is_bf16 or int8_on):
+        raise RuntimeError("the int8 P.V objects were demanded (SAGEATTN_SK1_I8PV=1 / sk1_i8pv=True) but int8 is "
+                           "off for this fp16 call")
+    if want_v and (is_bf16 or int8_on):
+        sm_v = float(sm_scale if sm_scale is not None else qq.size(3) ** -0.5)
+        out, _ = _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm_v, bool(smooth_k), _arch,
+                           v_strict)
+        if out is not None:
+            return out, None
     if is_bf16 and d64:
         # a D=64 call on a D=128 object would read the wrong KSTRIDE
         if b_strict or strict:
@@ -859,20 +879,6 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                 % (SK1_HSACO_NAME_B, SK1_HSACO_NAME_BN))
         _log_once("bf16 object is head_dim 128 only (head_dim=64)")
         return None, "bf16_d128_only"
-    # The int8 P.V objects first; a call they do not take continues to the objects below. An fp16 call with int8
-    # off (`int8=False` / `SAGEATTN_SK1_INT8=0`) asked for the fp8 Q.K objects, so it skips them.
-    want_v = bool(SK1_I8PV) if i8pv is None else bool(i8pv)
-    v_strict = SK1_I8PV_STRICT if i8pv is None else bool(i8pv)
-    int8_on = bool(SK1_INT8) if int8 is None else bool(int8)
-    if want_v and v_strict and (d64 or not (is_bf16 or int8_on)):
-        raise RuntimeError("the int8 P.V objects were demanded (SAGEATTN_SK1_I8PV=1 / sk1_i8pv=True) but %s"
-                           % ("they are head_dim 128 only" if d64 else "int8 is off for this fp16 call"))
-    if want_v and not d64 and (is_bf16 or int8_on):
-        sm_v = float(sm_scale if sm_scale is not None else qq.size(3) ** -0.5)
-        out, _ = _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm_v, bool(smooth_k), _arch,
-                           v_strict)
-        if out is not None:
-            return out, None
     # the objects below take a single `N` from `q`: a longer K would be silently truncated and a shorter K would
     # read out of bounds
     if qq.size(2) != kk.size(2):

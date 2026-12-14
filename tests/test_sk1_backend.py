@@ -99,12 +99,12 @@ def test_large_v_outlier_stays_finite(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("which", ["q", "k", "v"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
-@pytest.mark.parametrize("i8pv", [True, False])
-def test_non_finite_input_is_not_hidden(dtype, which, bad, i8pv):
+@pytest.mark.parametrize("i8pv, head_dim", [(True, 128), (False, 128), (True, 64)])
+def test_non_finite_input_is_not_hidden(dtype, which, bad, i8pv, head_dim):
     # Under SDPA a bad Q element makes its query row non-finite, a bad V element its channel, and a bad K element
     # every row of the head (NaN) or the rows that score it +inf (inf). Quantising the element to a finite int8 or
     # fp8 value must not turn that into plausible output; the other heads stay finite.
-    q, k, v = _rand_qkv(1, 8, 512, seed=3, dtype=dtype)
+    q, k, v = _rand_qkv(1, 8, 512, seed=3, dtype=dtype, head_dim=head_dim)
     dict(q=q, k=k, v=v)[which][0, 0, 9, 3] = bad
     out = _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=i8pv)
     if which == "k":
@@ -148,7 +148,8 @@ def test_int8_is_the_fp16_default():
 
 
 def test_short_calls_go_to_sdpa():
-    # Below 2^31 multiply-adds (B*H*Nq*Nk*D) a call is PyTorch's SDPA, bit for bit; larger calls stay on the kernels.
+    # Below 2^31 multiply-adds (B*H*Nq*Nk*D), 2^32 at head_dim 64, a call is PyTorch's SDPA, bit for bit; larger calls
+    # stay on the kernels.
     code = """
         import torch
         import torch.nn.functional as F
@@ -164,10 +165,14 @@ def test_short_calls_go_to_sdpa():
         nhd = out.is_contiguous() and torch.equal(out, ref.transpose(1, 2))
         q, k, v = r(1, 16, 1024, 128), r(1, 16, 1024, 128), r(1, 16, 1024, 128)
         large = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
-        print("RESULT", cross, nhd, large)
+        q, k, v = r(2, 20, 1024, 64), r(2, 20, 1024, 64), r(2, 20, 1024, 64)
+        d64 = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
+        q, k, v = r(2, 20, 1536, 64), r(2, 20, 1536, 64), r(2, 20, 1536, 64)
+        d64_large = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
+        print("RESULT", cross, nhd, large, d64, d64_large)
     """
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "False"]
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False", "False", "False"]
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "False", "True", "False"]
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False", "False", "False", "False", "False"]
 
 
 def test_int8_switch_off_gives_the_fp8_kernel():
@@ -202,13 +207,37 @@ def test_switched_off_still_works(env, dtype):
     assert float(rel) < MAX_REL_RMS
 
 
+# head_dim 64 on the int8 P.V objects: relative error about 0.010-0.015 on N(0,1) inputs, where PR #368's path has
+# 0.031-0.039.
+MAX_REL_RMS_D64 = 0.025
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_head_dim_64_falls_back(dtype):
-    q, k, v = _rand_qkv(1, 4, 512, seed=7, dtype=dtype, head_dim=64)
-    out = _sageattn()(q, k, v, tensor_layout="HND")
-    assert out.shape == q.shape
-    assert torch.isfinite(out).all()
-    assert _rel_rms(out, _reference(q, k, v, False)) < MAX_REL_RMS
+@pytest.mark.parametrize("n", [65, 100, 129, 300, 1000])
+@pytest.mark.parametrize("causal", [False, True])
+def test_head_dim_64_is_served_and_accurate(dtype, n, causal):
+    from sageattention.sk1_backend import try_sk1_t1
+    q, k, v = _rand_qkv(2, 4, n, seed=7, dtype=dtype, head_dim=64)
+    out, reason = try_sk1_t1(q, k, v, tensor_layout="HND", is_causal=causal)
+    assert out is not None, reason
+    assert out.shape == q.shape and out.dtype == dtype
+    assert _rel_rms(out, _reference(q, k, v, causal)) < MAX_REL_RMS_D64
+    nhd = _sageattn()(*(t.transpose(1, 2).contiguous() for t in (q, k, v)), tensor_layout="NHD", is_causal=causal)
+    assert torch.equal(nhd.transpose(1, 2), out)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("case", ["dominant_channel", "outlier_keys"])
+def test_head_dim_64_unrotated_and_per_token_tiles(dtype, case):
+    # a dominant K channel turns the head's rotation off, outlier keys give per-token K scales (the mixed object)
+    q, k, v = _rand_qkv(1, 8, 2048, seed=8, dtype=dtype, head_dim=64)
+    if case == "dominant_channel":
+        k[..., 3] *= 30
+    else:
+        k[:, :, ::97] *= 12
+    ref = _reference(q, k, v, False)
+    err = _rel_rms(_sageattn()(q, k, v, tensor_layout="HND"), ref)
+    assert err <= _rel_rms(_sageattn()(q, k, v, tensor_layout="HND", sk1_backend=False), ref)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -409,9 +438,9 @@ def test_i8pv_is_more_accurate_than_fp8_pv(causal, dtype):
     assert _rel_rms(new, ref) < 0.8 * _rel_rms(old, ref)
 
 
-@pytest.mark.parametrize("n, scale, head_dim", [(100, None, 128), (1000, -0.05, 128), (1000, None, 64)])
+@pytest.mark.parametrize("n, scale, head_dim", [(100, None, 128), (1000, -0.05, 128), (60, None, 64)])
 def test_i8pv_refusals_fall_back(n, scale, head_dim):
-    # fewer than 135 tokens, a negative scale and head_dim 64 go to the previous objects
+    # fewer than 129 tokens (65 at head_dim 64) and a negative scale go to the previous objects
     q, k, v = _rand_qkv(1, 4, n, seed=7, head_dim=head_dim)
     sa = _sageattn()
     out = sa(q, k, v, tensor_layout="HND", sm_scale=scale)
@@ -436,10 +465,11 @@ def test_i8pv_switch_off():
     assert _run_fresh(code, SAGEATTN_SK1_I8PV="0") == ["True"]
 
 
-@pytest.mark.parametrize("head_dim, int8", [(64, None), (128, False)])
-def test_i8pv_strict_raises_where_it_cannot_serve(head_dim, int8):
-    # head_dim 64, and an fp16 call that asked for fp8 Q.K, are not served by the int8 P.V objects
-    q, k, v = _rand_qkv(1, 4, 512, seed=7, head_dim=head_dim)
+@pytest.mark.parametrize("n, head_dim, int8", [(60, 64, None), (512, 128, False)])
+def test_i8pv_strict_raises_where_it_cannot_serve(n, head_dim, int8):
+    # a head_dim 64 call under 65 tokens, and an fp16 call that asked for fp8 Q.K, are not served by the int8 P.V
+    # objects
+    q, k, v = _rand_qkv(1, 4, n, seed=7, head_dim=head_dim)
     with pytest.raises(RuntimeError):
         _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=True, sk1_int8=int8)
 
