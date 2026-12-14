@@ -1769,3 +1769,18 @@ anything changed. The entries below are the ones that needed one.
 **Result.** V floor: none of the 114,304 tiles of the 18 captures (fp16 and bf16) comes within 1000× of 1e-4. With one 10⁴–10⁷× V outlier whose softmax weight is near zero, the error grows in proportion to the outlier with either floor: the mean shift keeps the other tiles far above the floor, and the damage is the outlier's own tile, whose other 63 keys quantise to zero, that is to the V mean. With a pair of outliers that cancel in the mean, 1e-30 is at most 2 % better and at 10⁷× worse (2.13 against 0.999). Dead waves: 0.98–1.006× at 4097 queries with the A/A twin as wide, 0.993–1.001× on Krea2's calls. LDS scale: 0.993–1.009×, slower on NHD. K mean: the two prologues' outputs differ by at most 2.3·10⁻⁴ relative, with equal mean error (0.01488 fp16, 0.02072 bf16) and neither better more often.
 
 **Status:** refuted; none changed. A test holds the two prologues within 1e-3 of each other.
+
+### F189 — The int8 P·V kernel at head_dim 64 <sub>(v0.7.1)</sub>
+
+**Question.** F185 judged a head_dim 64 int8 kernel of comfy-kitchen's design not faster than PR #368 at every shape, and built none. The same kernel and prologue take their head dim from one macro. Run at 64, how accurate and how fast is it?
+
+**Result.** The 128 objects' machine code is unchanged by the parametrisation. On N(0,1) inputs (B=2, H=10, 65 to 4096 tokens, causal or not, fp16 and bf16) the relative error against fp32 SDPA is 0.010–0.0145, against PR #368's 0.031–0.038; heads with a dominant K channel (no rotation) and outlier keys (per-token tiles) stay at or below PR #368's error, and NHD output is bit-identical to HND. Time on NHD calls as ComfyUI passes them, PR #368's over this kernel's (above 1 means this kernel is faster), A/A twin within 5 %:
+
+| | SDXL 4096 tok, 10 heads | SD3.5 4250, 24 | SDXL 1536 px, 9216, 10 | video 8192, 32 | 16384, 32 | 32760, 32 |
+|---|---|---|---|---|---|---|
+| bf16 | 1.08 | 1.36 | 1.01 | 1.04 | 0.99 | 1.02 |
+| fp16 | 0.86 | 1.29 | 1.01 | 0.91 | 0.98 | 1.01 |
+
+PR #368's fp16 path has a fast route for NHD calls of exactly 512, 1024, 2048, 4096 or 8192 tokens; at 2048 tokens it takes 0.71–0.81 of this kernel's time, at 4096 0.86, at 8192 0.91, with relative error 0.038–0.039 against 0.014. Against SDPA the kernel takes 0.45–0.62 of its time from 4096 tokens up, but SDPA stays faster below about 4.6·10⁹ multiply-adds (0.73–0.77 of the kernel's time at 2.7·10⁹, 0.95–0.97 at 4.2·10⁹, 1.05–1.07 at 5.4·10⁹), so head_dim 64 calls below 2³² now go to SDPA. The K tile's LDS row stride was tried at 72, 80, 88, 96 and 104 bytes: 88 kept, 72 and 104 within noise, 96 15–22 % slower. No real head_dim 64 activations were captured; the numbers are on random inputs.
+
+**Status:** v0.7.1 pre-release.

@@ -5,6 +5,20 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
+## v0.7.1 (pre-release) — 2.2.0+amd.gfx12.9
+
+**head_dim 64 on the int8 P·V kernels: a third of PR #368's error at SDXL, SD3.5 and video shapes.**
+
+- **The int8 P·V kernel and its prologue at head_dim 64** (`attn_i8pv_*_d64`, `kv_prologue_i8pv_d64`, built
+  from the same sources). Relative error on random inputs is 0.010–0.015 against PR #368's 0.031–0.039.
+  bf16 calls take 0.74–1.01× PR #368's time. fp16 calls take 0.78–1.02×, except at exactly 2048, 4096 and
+  8192 tokens, where PR #368 has an fp16 fast path that is 1.10–1.41× faster than this kernel and has
+  2.7× its error (F189). Calls from 65 keys are served; the head_dim 128 objects' machine code is unchanged.
+- **head_dim 64 calls below 2³² multiply-adds go to SDPA** (2³¹ before): the kernel catches up with
+  SDPA at about 4.6·10⁹.
+- No real head_dim 64 activations were captured: the accuracy numbers are on random inputs, so this is a
+  pre-release.
+
 ## v0.7.0 — 2.2.0+amd.gfx12.8
 
 **NaN and Inf stay visible, more calls reach SDPA instead of misfiring, and the fallback kernels are
