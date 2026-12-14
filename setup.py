@@ -40,6 +40,7 @@ The compile takes tens of minutes. The `.hsaco` code objects under
 import ast
 import os
 import sys
+import sysconfig
 import threading
 import warnings
 from packaging.version import parse, Version
@@ -105,25 +106,30 @@ def _msvc_toolset():
     return "unknown"
 
 
-def write_build_stamp(torch, abi):
-    """Record the triple this build actually used.  Called from the `build_ext` configuration path."""
+def write_build_stamp(torch, abi, arches, pyd_sha256=None, extra_paths=()):
+    """Record the triple and the GPU targets this build actually used. Called from the `build_ext` configuration
+    path, and again after a successful compile with each extension's sha256 (into `extra_paths` too, since
+    `build_py` has already copied the first stamp into the build tree by then)."""
     import platform
 
     stamp = {
         "BUILD_TORCH": torch.__version__,
         "BUILD_ROCM": torch.version.hip or "",
-        "BUILD_ARCH": TARGET_ARCH,
+        "BUILD_ARCH": ";".join(arches),
         "BUILD_PYTHON": platform.python_version(),
         "BUILD_GLIBCXX_USE_CXX11_ABI": bool(abi),
         "BUILD_MSVC": _msvc_toolset(),
         "BUILD_ID": f"sageattention-gfx12/{VERSION}",
         "BUILD_STAMP_SOURCE": "build-time",
     }
+    if pyd_sha256:
+        stamp["BUILD_PYD_SHA256"] = dict(pyd_sha256)
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), STAMP_REL)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(STAMP_HEADER)
-        for key, value in stamp.items():
-            fh.write("%s = %r\n" % (key, value))
+    for target in (path,) + tuple(extra_paths):
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(STAMP_HEADER)
+            for key, value in stamp.items():
+                fh.write("%s = %r\n" % (key, value))
     print(f"Recorded build stamp {path}: torch={stamp['BUILD_TORCH']} hip={stamp['BUILD_ROCM']}")
     return stamp
 
@@ -215,11 +221,12 @@ if not SKIP_CUDA_BUILD:
         from torch.utils.cpp_extension import BuildExtension, CUDAExtension, ROCM_HOME
 
         ABI = 1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0
-        write_build_stamp(torch, ABI)
         rocm_home = configure_rocm(ROCM_HOME)
         cpp_extension.ROCM_HOME = rocm_home
         amd_arches = rocm_arches(torch) or [TARGET_ARCH]
         os.environ.setdefault("PYTORCH_ROCM_ARCH", ";".join(amd_arches))
+        amd_arches = [a for a in os.environ["PYTORCH_ROCM_ARCH"].replace(",", ";").split(";") if a]
+        write_build_stamp(torch, ABI, amd_arches)
         print(f"Target AMD GPU architectures: {amd_arches}")
 
         # torch appends the standard its own headers need, but only when the
@@ -341,6 +348,15 @@ if not SKIP_CUDA_BUILD:
                 self.thread_ext_name_map[threading.current_thread().ident] = ext.name
                 return super().build_extension(ext)
 
+            def run(self):
+                super().run()
+                # bind the stamp to the binaries just built: `--no-build-ext` checks these hashes
+                built = {os.path.basename(self.get_ext_fullpath(e.name)): _sha256(self.get_ext_fullpath(e.name))
+                         for e in self.extensions}
+                lib_stamp = os.path.join(self.build_lib, STAMP_REL)
+                write_build_stamp(torch, ABI, amd_arches, pyd_sha256=built,
+                                  extra_paths=(lib_stamp,) if os.path.isdir(os.path.dirname(lib_stamp)) else ())
+
         cmdclass = {"build_ext": BuildExtensionSeparateDir} if ext_modules else {}
     elif not NO_BUILD_EXT and os.getenv("SAGEATTN_SKIP_CUDA_BUILD", "0").upper() not in {"1", "TRUE", "YES"}:
         raise RuntimeError(
@@ -349,7 +365,41 @@ if not SKIP_CUDA_BUILD:
             "SageAttention for CUDA instead."
         )
 
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+PYD_NAMES = tuple("%s%s" % (m, sysconfig.get_config_var("EXT_SUFFIX")) for m in ("_qattn_gfx12_native", "_fused"))
+
+
+def check_prebuilt():
+    """`--no-build-ext` packages whatever binaries sit in the tree, so it refuses a tree whose stamp is missing,
+    whose binaries are not for this interpreter, or whose binaries differ from the hashes the stamp recorded."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(here, STAMP_REL)):
+        raise SystemExit("--no-build-ext: %s is missing; the wheel would pin the wrong torch" % STAMP_REL)
+    for name in PYD_NAMES:
+        if not os.path.isfile(os.path.join(here, "sageattention", name)):
+            raise SystemExit("--no-build-ext: sageattention/%s is missing (binaries must match this interpreter, "
+                             "Python %d.%d)" % (name, sys.version_info.major, sys.version_info.minor))
+    recorded = _stamp_value("BUILD_PYD_SHA256", None)
+    if recorded:
+        for name in PYD_NAMES:
+            got = _sha256(os.path.join(here, "sageattention", name))
+            if recorded.get(name) != got:
+                raise SystemExit("--no-build-ext: sageattention/%s does not match the stamp (sha256 %s, stamp %s)"
+                                 % (name, got, recorded.get(name)))
+
+
 if NO_BUILD_EXT:
+    check_prebuilt()
+
+if NO_BUILD_EXT or (SKIP_CUDA_BUILD and "bdist_wheel" in sys.argv and "sdist" not in sys.argv):
     # `root_is_pure` is derived from `distribution.has_ext_modules()`, which is
     # just `bool(ext_modules)`. With ext_modules emptied, setuptools would tag the
     # wheel py3-none-any and drop the payload under `.data/purelib/`. A dummy
@@ -399,7 +449,7 @@ setup(
     url="https://github.com/thu-ml/SageAttention",
     packages=find_packages(include=["sageattention", "sageattention.*"]),
     package_data={
-        "sageattention": ["*.pyd"],
+        "sageattention": list(PYD_NAMES),
         # The prebuilt gfx1201 code objects ship as package data, with the ctypes loader and the
         # fused quantiser they need. No compiler or ROCm toolchain is required to install them;
         # the HIP runtime DLL is resolved at runtime (sageattention/sk1_backend/sk1_loader.py).
