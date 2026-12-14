@@ -137,19 +137,13 @@ def check_runtime(raise_on_failure: bool = True) -> dict:
     }
     status["gfx12_device"] = any(a.startswith("gfx12") for a in status["device_archs"])
 
-    from . import core
-
-    status["gfx12_native_enabled"] = bool(core.GFX12_NATIVE_ENABLED)
-    status["gfx12_import_error"] = core.GFX12_NATIVE_IMPORT_ERROR
-
-    if not raise_on_failure:
-        return status
-
     allow_unverified = os.environ.get(
         "SAGEATTENTION_ALLOW_UNVERIFIED_TORCH", ""
     ).strip().lower() in {"1", "true", "yes"}
 
-    if torch.__version__ != BUILD_TORCH and not allow_unverified:
+    # Compared before `core` imports the extension: a .pyd built against another torch can fail
+    # in its own initialisation instead of raising the clean ImportError below.
+    if raise_on_failure and torch.__version__ != BUILD_TORCH and not allow_unverified:
         raise SageAttentionABIError(
             f"{BUILD_ID} was built against torch=={BUILD_TORCH} but this "
             f"interpreter has torch=={torch.__version__}.\n"
@@ -161,6 +155,14 @@ def check_runtime(raise_on_failure: bool = True) -> dict:
             f"torch=={BUILD_TORCH}. Set SAGEATTENTION_ALLOW_UNVERIFIED_TORCH=1 "
             f"to bypass this check (unsupported)."
         )
+
+    from . import core
+
+    status["gfx12_native_enabled"] = bool(core.GFX12_NATIVE_ENABLED)
+    status["gfx12_import_error"] = core.GFX12_NATIVE_IMPORT_ERROR
+
+    if not raise_on_failure:
+        return status
 
     if status["gfx12_native_enabled"]:
         return status

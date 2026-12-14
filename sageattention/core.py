@@ -22,6 +22,8 @@ import subprocess
 import re
 import warnings
 
+from ._version import BUILD_ARCH as _BUILD_ARCH
+
 # ---------------------------------------------------------------------------
 # AMD/gfx12 port: Triton is imported LAZILY.
 #
@@ -143,32 +145,6 @@ else:
     SK1_BACKEND = True          # DEFAULT: ON -- the p*amax_v overflow is fixed by attn_fp8qk_f16.
     SK1_BACKEND_STRICT = False  # ... with a silent fallback everywhere else.  =0 forces it OFF.
 
-#: INT8 Q.K objects, ON by default for fp16 with head_dim 128.
-#:
-#: Unset `SAGEATTN_SK1_INT8` routes the prebuilt SK1 path to the two int8 objects
-#: (`sageattention/sk1_backend/attn_int8qk_f16.gfx1201.hsaco` for contiguous HND,
-#: `attn_int8qk_f16_strided.gfx1201.hsaco` for strided-HND/NHD) and to the int8 prologue, which quantises K per
-#: token to int8 (`scale = max(max|k|,1)/127`, round-to-nearest-even, clamp [-128,127]) instead of
-#: e4m3. Q.K then runs on `v_wmma_i32_16x16x16_iu8` with int32 accumulators. The V / P.V path is the
-#: fp8 one, unchanged. On the accuracy and edge-length test cells the contiguous object was more
-#: accurate than the fp8 kernel on every cell, at a 1.6-2.5 % kernel-only cost.
-#:
-#: `=1` is ON and strict: a call the int8 path cannot serve raises. `=0` is the fp8 behaviour, bit
-#: for bit. Unset is ON with a normal fallback: a call int8 cannot serve goes to the fp8 SK1
-#: objects, and only if those cannot serve it either does the caller continue to its PR #368 path.
-#: `SAGEATTN_SK1_BACKEND=0` wins over `=1` (no SK1 at all). `head_dim == 64` and every bf16 call are
-#: not served by int8 (the objects are fp16-Q/O, D=128 only); there is no int8 bf16 object.
-_sk1_i8_env = os.environ.get("SAGEATTN_SK1_INT8", "").strip().lower()
-if _sk1_i8_env in ("1", "true", "yes", "on"):
-    SK1_INT8 = True             # forced ON
-    SK1_INT8_STRICT = True      # ... and a failure of the int8 path raises
-elif _sk1_i8_env in ("0", "false", "no", "off"):
-    SK1_INT8 = False
-    SK1_INT8_STRICT = False
-else:
-    SK1_INT8 = True             # DEFAULT: ON -- int8 Q.K, with a NORMAL fallback
-    SK1_INT8_STRICT = False     # ... so a call int8 cannot serve still gets served
-
 #: The BF16 Q/O objects. `SAGEATTN_SK1_BF16=1` routes a bf16 call to `attn_fp8qk_bf16.gfx1201.hsaco`
 #: (contiguous HND) or `attn_fp8qk_bf16_strided.gfx1201.hsaco` (strided-HND/NHD), which are the same kernel
 #: source as the fp16 pair with the Q/O element type as a template parameter
@@ -203,6 +179,31 @@ def get_cuda_version():
     except Exception as e:
         print("Failed to get CUDA version:", e)
     return None, None
+
+
+#: The gfx12 targets the native extension was compiled for (the build stamp's `BUILD_ARCH`, `;`-separated).
+#: A gfx12 device outside this list has no device code in the extension, so `sageattn` sends its calls to SDPA.
+GFX12_NATIVE_ARCHS = tuple(a for a in _BUILD_ARCH.replace(",", ";").split(";") if a)
+
+
+def _sdpa(q, k, v, tensor_layout, is_causal, sm_scale):
+    """torch SDPA in the caller's layout (`HND` or `NHD`)."""
+    hd = 1 if tensor_layout == "HND" else 2
+    qh, kh, vh = (t if hd == 1 else t.transpose(1, 2) for t in (q, k, v))
+    out = F.scaled_dot_product_attention(qh, kh, vh, is_causal=is_causal, scale=sm_scale,
+                                         enable_gqa=q.size(hd) != k.size(hd))
+    return out if hd == 1 else out.transpose(1, 2).contiguous()
+
+
+_ARCH_BY_DEVICE = {}
+
+
+def _device_arch(index):
+    """The arch of device `index`, looked up once: `sageattn` needs it on every call."""
+    arch = _ARCH_BY_DEVICE.get(index)
+    if arch is None:
+        arch = _ARCH_BY_DEVICE[index] = get_cuda_arch_versions()[index]
+    return arch
 
 
 def get_cuda_arch_versions():
@@ -518,11 +519,22 @@ def sageattn_qk_int8_pv_gfx12_native(
     gfx12_native = _require_gfx12_native()
     gfx12_prepare_attn_hnd = _qattn_gfx12_prepare_attn_hnd
 
-    assert q.is_cuda, "Input tensors must be on cuda/HIP."
-    assert q.device == k.device == v.device, "All tensors must be on the same device."
-    assert q.dtype == k.dtype == v.dtype, "All tensors must have the same dtype."
-    assert q.dtype in [torch.float16, torch.bfloat16], "gfx12 native path supports fp16/bf16 inputs."
-    assert tensor_layout in ["HND", "NHD"], "tensor_layout must be either 'HND' or 'NHD'."
+    # real checks, not asserts: `python -O` strips asserts, and these guard raw extension launches
+    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+        raise ValueError("Input tensors must be on cuda/HIP.")
+    if not (q.device == k.device == v.device):
+        raise ValueError("All tensors must be on the same device.")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError("All tensors must have the same dtype.")
+    if q.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("gfx12 native path supports fp16/bf16 inputs.")
+    if tensor_layout not in ("HND", "NHD"):
+        raise ValueError("tensor_layout must be either 'HND' or 'NHD'.")
+    if min(q.shape) == 0 or min(k.shape) == 0:
+        raise ValueError("gfx12 native path needs non-empty q/k/v, got %s / %s." % (tuple(q.shape), tuple(k.shape)))
+    if _device_arch(q.device.index) not in GFX12_NATIVE_ARCHS:
+        raise RuntimeError("sageattention's native extension has no %s code (built for %s)"
+                           % (_device_arch(q.device.index), ", ".join(GFX12_NATIVE_ARCHS)))
     input_dtype = q.dtype
 
     if smooth_v:
@@ -881,6 +893,7 @@ def sageattn_qk_int8_pv_gfx12_native(
 
     def _quant_qk_hnd(q_src: torch.Tensor, k_src: torch.Tensor, km_src: Optional[torch.Tensor]):
         if qk_quant_gran == "per_thread":
+            _lazy_triton()
             return per_thread_int8_triton(
                 q_src, k_src, km_src, BLKQ=128,
                 WARPQ=(16 if (head_dim == 128 and pv_accum_dtype == "fp16+fp32") else 32),
@@ -1160,7 +1173,7 @@ def sageattn(
         with ``sk1_int8=False`` asked for fp8 Q.K and skips them too.
     """
         
-    arch = get_cuda_arch_versions()[q.device.index]
+    arch = _device_arch(q.device.index)
     if arch.startswith("gfx12"):
         # The gfx12 native kernels implement no attention mask. `sageattn` does
         # not advertise an `attn_mask` parameter, so ComfyUI's capability probe
@@ -1179,14 +1192,19 @@ def sageattn(
         # while int8 K without it loses layers whose keys share one direction: Krea2's first block goes
         # from 0.008-0.015 relative error to 0.20-0.36 (F176). Stock ComfyUI passes smooth_k=False.
         kwargs["smooth_k"] = True
-        if SDPA_SHORT and not return_lse and tensor_layout in ("HND", "NHD") and q.dtype in (torch.float16, torch.bfloat16):
+        sdpa_ok = not return_lse and tensor_layout in ("HND", "NHD")
+        # The quantised kernels have no backward pass, so their output carries no grad_fn. A call that wants
+        # gradients goes to SDPA, as the short calls already do, instead of silently returning none.
+        if sdpa_ok and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+        # an empty batch, head or sequence has nothing to launch; SDPA returns the empty output
+        if sdpa_ok and (q.numel() == 0 or k.numel() == 0):
+            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+        if SDPA_SHORT and sdpa_ok and q.dtype in (torch.float16, torch.bfloat16):
             hd = 1 if tensor_layout == "HND" else 2
             nq, nk = q.size(3 - hd), k.size(3 - hd)
             if q.size(0) * q.size(hd) * nq * nk * q.size(3) < 2 ** 31 and not (is_causal and nq != nk):
-                qh, kh, vh = (t if hd == 1 else t.transpose(1, 2) for t in (q, k, v))
-                out = F.scaled_dot_product_attention(qh, kh, vh, is_causal=is_causal, scale=sm_scale,
-                                                     enable_gqa=q.size(hd) != k.size(hd))
-                return out if hd == 1 else out.transpose(1, 2).contiguous()
+                return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
         fast_path_keys = {"value_dtype", "smooth_k", "qk_quant_gran", "pv_accum_dtype", "smooth_v"}
         # ------------------------------------------------------------------ prebuilt SK1
         # ON by default, and the packaged object is `attn_fp8qk_f16` (the p*amax_v fp8 overflow of
@@ -1237,7 +1255,15 @@ def sageattn(
                 if _sk1_out is not None:
                     return _sk1_out
             except ImportError:
-                pass  # the prebuilt object or a dependency is absent -> shipped path
+                # the prebuilt object or a dependency is absent -> shipped path, unless the backend was demanded
+                if _sk1_strict:
+                    raise
+        if arch not in GFX12_NATIVE_ARCHS:
+            # the native extension carries no device code for this arch, so a launch could only fail
+            if sdpa_ok:
+                return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+            raise RuntimeError("sageattention's native extension has no %s code (built for %s), and SDPA cannot "
+                               "serve return_lse or this layout" % (arch, ", ".join(GFX12_NATIVE_ARCHS)))
         value_dtype = kwargs.get("value_dtype", "auto")
         value_dtype = value_dtype.lower() if isinstance(value_dtype, str) else value_dtype
         gfx12_fast_common = (
@@ -1535,15 +1561,16 @@ def sageattn_varlen(
     - `smooth_k` will introduce slight overhead but will improve the accuracy under most circumstances.
     """
     
+    _lazy_triton()
     dtype = q.dtype
     assert q.is_cuda, "Input tensors must be on cuda."
     assert dtype in [torch.float16, torch.bfloat16], "Input tensors must be in dtype of torch.float16 or torch.bfloat16"
     assert q.device == k.device == v.device, "All tensors must be on the same device."
     assert q.dtype == k.dtype == v.dtype, "All tensors must have the same dtype."
 
-    # FIXME(DefTruth): make sage attention work compatible with distributed 
-    # env, for example, xDiT which launch by torchrun. Without this workaround, 
-    # sage attention will run into illegal memory access error after first 
+    # FIXME(DefTruth): make sage attention work compatible with distributed
+    # env, for example, xDiT which launch by torchrun. Without this workaround,
+    # sage attention will run into illegal memory access error after first
     # inference step in distributed env for multi gpus inference. This small
     # workaround also make sage attention work compatible with torch.compile
     # through non-fullgraph compile mode.
