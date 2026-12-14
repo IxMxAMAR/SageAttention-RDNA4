@@ -4,11 +4,10 @@
 // The bug: the P fold is `p8 = e4m3(p * sv * 448) = e4m3(p * max(amax_v,1))` with p <= 1
 // and no clamp (see the P fold below).  amax_v is unbounded, so any key token with
 // |V| > 448 overflows e4m3 (max normal 448) and the output goes non-finite.
-// The fix: a per-(b,h) scalar S = clamp_min(max_j sv(j), 1) is passed in as the 12th
-// argument; the prologue stages SV' = sv/S, so the kernel's unchanged `sr = SV'*448` is
-// amax_v/S <= 448 for every key, and the epilogue carries the compensating `x S`.
-// S == 1.0f exactly iff every amax_v <= 448 => SV' == SV bit-for-bit and
-// fl(1.0f/x) == fl(1.0f/x) => bit-identical to the kernel without the `S` argument on every |V| <= 448 input.
+// The fix: a per-(b,h) scalar S = max_j sv(j) is passed in as the 12th argument; the caller stages
+// SV' = sv/S, so the kernel's unchanged `sr = SV'*448` is 448 * amax_v / max_j amax_v <= 448 for every key,
+// and the epilogue carries the compensating `x S`. The largest key's P fold uses the whole e4m3 range
+// whatever the scale of V; a fixed S = 1 pushed small-|V| folds into e4m3 subnormals.
 //
 // Base: an earlier kernel with hoisted LDS base pointers and the x448 folded into the staged SV.
 // Structure change in the KV loop, for each 64-key tile j:

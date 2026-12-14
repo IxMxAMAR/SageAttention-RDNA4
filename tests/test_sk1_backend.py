@@ -97,6 +97,16 @@ def test_large_v_outlier_stays_finite(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_fallback_error_does_not_grow_as_v_shrinks(dtype):
+    # The fp8 P fold is scaled by the largest key's V scale, so small V does not fall into e4m3 subnormals.
+    q, k, v = _rand_qkv(1, 8, 1024, seed=4, dtype=dtype)
+    small = (v.float() * 0.01).to(dtype)
+    err = [_rel_rms(_sageattn()(q, k, x, tensor_layout="HND", sk1_i8pv=False), _reference(q, k, x, False))
+           for x in (v, small)]
+    assert err[1] < 1.1 * err[0]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("causal", [False, True])
 def test_nhd_equals_hnd_bitwise(causal, dtype):
     n = 300
@@ -282,6 +292,22 @@ def test_triton_prologue_gives_the_same_bits_without_smooth_k(dtype):
         print("RESULT", hashlib.sha256(out.float().cpu().numpy().tobytes()).hexdigest())
     """ % dtype
     assert _run_fresh(code, SAGEATTN_SK1_PROLOGUE="hip") == _run_fresh(code, SAGEATTN_SK1_PROLOGUE="triton")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_triton_prologue_stays_close_with_smooth_k(dtype, monkeypatch):
+    # The HIP prologue takes the K mean in fp64, the Triton one in fp32 tiles, so with smooth_k the bits differ. On
+    # the 18 real captures the two outputs are at most 2.3e-4 apart and equally accurate.
+    pytest.importorskip("triton")
+    import sageattention.sk1_backend as sk1
+    q, k, v = _rand_qkv(1, 8, 777, seed=6, dtype=dtype)
+    k = k + 8 * torch.randn(1, 1, 1, HEAD_DIM, device="cuda", dtype=dtype)
+    hip, reason = sk1.try_sk1_t1(q, k, v, tensor_layout="HND", smooth_k=True, i8pv=False)
+    assert hip is not None, reason
+    monkeypatch.setitem(sk1._HIP_PS, (sk1._arch_now(), torch.cuda.current_device()), None)
+    triton, reason = sk1.try_sk1_t1(q, k, v, tensor_layout="HND", smooth_k=True, i8pv=False)
+    assert triton is not None, reason
+    assert _rel_rms(triton, hip.float()) < 1e-3
 
 
 def test_default_path_compiles_no_triton_kernel(tmp_path):

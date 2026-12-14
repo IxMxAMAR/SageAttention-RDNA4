@@ -401,7 +401,7 @@ class Sk1Attn:
     (`attn_fp8qk_bf16*` -> bf16, else fp16): fp16 objects refuse a bf16 call and vice versa.
 
     Every packaged object takes a 12th argument `S` (B*H,) fp32, the per-`(b,h)` rescale
-    `clamp_min(max_j sv(j), 1)` the prologue applied to `SV`, between `VMEAN` and `O`. `with_s`
+    `max_j sv(j)` the caller applied to `SV`, between `VMEAN` and `O`. `with_s`
     selects it and defaults to `True`.
     """
 

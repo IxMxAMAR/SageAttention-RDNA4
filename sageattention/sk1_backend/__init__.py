@@ -7,9 +7,9 @@ self-contained `elf64-amdgpu` file with no C++ imports, so the `c10` ABI mismatc
 
 * `attn_fp8qk_f16` (contiguous HND) and `attn_fp8qk_f16_strided` (strided HND and NHD, six extra
   stride arguments for Q and O). Both take a per-(b,h) scale `S` as a 12th argument:
-  `S = clamp_min(max_j sv(j), 1)` is computed on the device and `SV' = SV/S` is staged, so a key
-  token with `|V| > 448` cannot overflow the fp8 conversion in the P-fold (the output used to go
-  non-finite). `S == 1.0` exactly when every `amax_v <= 448`.
+  `S = max_j sv(j)` is computed on the device and `SV' = SV/S` is staged, so a key token with
+  `|V| > 448` cannot overflow the fp8 conversion in the P-fold and the largest key's fold uses the
+  whole e4m3 range at any scale of V.
 * `attn_int8qk_f16` / `attn_int8qk_f16_strided`: INT8 Q.K variants (K quantised per token to int8,
   V / P.V as fp8). fp16, head_dim 128, used by default.
 * `attn_fp8qk_bf16` / `attn_fp8qk_bf16_strided`: the fp8 kernels with a bf16 Q/O element type.
@@ -398,14 +398,13 @@ def gfx1200_status() -> dict:
 def fold_v_scale(sv):
     """Stage `SV' = SV / S` on the device and return `S` (B*H,) fp32.
 
-    `S = clamp_min(max_j sv(j), 1)`, so `S > 1` exactly when some key row has `amax_v > 448`. The
-    kernel's P fold is `e4m3(p * amax_v)` with no clamp, so that would overflow e4m3 and make the
-    output non-finite; dividing `sv` by `S` keeps the fold's argument `<= 448` and the kernel's
-    epilogue multiplies by `S` again. Three device ops, no host sync. When every `amax_v <= 448`,
-    `S == 1.0` and `sv` is bit-for-bit unchanged.
+    `S = max_j sv(j)`. The kernel's P fold is `e4m3(p * 448 * sv(j))` with no clamp: the staged
+    `sv / S` keeps it `<= 448`, and puts the largest key at the top of the e4m3 range whatever the
+    scale of V (a fixed `S = 1` sent small-|V| folds into subnormals: relative error 0.036 instead of
+    0.015 at |V| x 0.05 on the real captures). The kernel's epilogue multiplies by `S` again. Two
+    device ops, no host sync. A NaN in `sv` makes `S`, and so the head's output, NaN.
     """
-    import torch
-    s = sv.amax(dim=1).clamp_min(1.0)
+    s = sv.amax(dim=1)
     sv.div_(s.unsqueeze(1))
     return s
 
