@@ -5,6 +5,38 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
+## v0.7.2 — 2.2.0+amd.gfx12.10
+
+**The int8 P·V kernels and their prologue are 3–9 % faster at head_dim 128 and about 9 % at
+head_dim 64, with the same output bits.**
+
+- **The tile loop carries fewer instructions around its matrix multiplies** (F190): K, V and scale
+  tiles are loaded at a shared base plus a 32-bit per-thread offset instead of through a 64-bit
+  pointer per thread, the WMMA seed and the LDS fragment addresses stay in registers across the loop,
+  the row maximum of the seeded scores is an integer max, and the barriers fence LDS only. Each
+  object takes whichever of two forms of the loop measured faster, and six head_dim 128 objects are
+  built without clang's scheduling pass after register allocation (`tools/build_hsaco.py`).
+- **The prologue divides by multiplying**: 96 of a thread's 98 divisions (at head_dim 128) are now
+  a product with a reciprocal, corrected once on its exact residual. Rounding and the int8 clamp are
+  one instruction each, V's tile is written to LDS already transposed, and the statistics pass keeps
+  four rows in flight. The prologue alone takes 0.85–0.96 of its v0.7.1 time, 0.72 at head_dim 64.
+- **Whole calls against v0.7.1**: 0.94 at Krea2's 8771 tokens in fp16 and bf16 (11.7 → 11.0 ms), 0.97
+  for NHD and for a 27 280-token fused bf16 view (125.5 → 121.4 ms), 0.91–0.93 at 4096 tokens, 0.94
+  at 16 384; 0.87–0.94 at head_dim 64, median 0.91 (2048–8192 tokens, random inputs).
+- **Output is bit-identical to v0.7.1** on the 18 real captures and on random shapes at both head
+  dims (fp16 and bf16, HND, NHD, causal, fused views; the fallback tiers too). The kernels compute
+  the same arithmetic in the same order. The prologue's quotients can differ from a true division in
+  the last bit in rare cases; none of the 5.7·10⁹ K and V codes compared differs, nor any scale or
+  mean, with NaN and Inf in K and V included.
+- A call whose keys would overflow the 32-bit offset ((head_dim − 1) · N_pad + 48 ≥ 2³², 33.8
+  million keys at head_dim 128) goes to the older objects.
+- The first full release with the head_dim 64 kernels of the v0.7.1 pre-release. Their accuracy
+  numbers are still on random inputs only. The gfx1200 objects are built from the same sources with
+  the same flags and have not been run on that card.
+- Tried and not kept (F190): 256-row blocks (4–6 % slower), a ninth wave per execution unit (1–3 %
+  slower), two row groups per wave, skipping tiles whose weights all round to zero (0.2–0.6 % for
+  different output bits), and a prologue without the residual correction (codes change, no faster).
+
 ## v0.7.1 (pre-release) — 2.2.0+amd.gfx12.9
 
 **head_dim 64 on the int8 P·V kernels: a third of PR #368's error at SDXL, SD3.5 and video shapes.**

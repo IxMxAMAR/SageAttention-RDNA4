@@ -1784,3 +1784,51 @@ anything changed. The entries below are the ones that needed one.
 PR #368's fp16 path has a fast route for NHD calls of exactly 512, 1024, 2048, 4096 or 8192 tokens; at 2048 tokens it takes 0.71–0.81 of this kernel's time, at 4096 0.86, at 8192 0.91, with relative error 0.038–0.039 against 0.014. Against SDPA the kernel takes 0.45–0.62 of its time from 4096 tokens up, but SDPA stays faster below about 4.6·10⁹ multiply-adds (0.73–0.77 of the kernel's time at 2.7·10⁹, 0.95–0.97 at 4.2·10⁹, 1.05–1.07 at 5.4·10⁹), so head_dim 64 calls below 2³² now go to SDPA. The K tile's LDS row stride was tried at 72, 80, 88, 96 and 104 bytes: 88 kept, 72 and 104 within noise, 96 15–22 % slower. No real head_dim 64 activations were captured; the numbers are on random inputs.
 
 **Status:** v0.7.1 pre-release.
+
+## 18. A speed pass on the int8 P·V kernels (v0.7.2)
+
+The kernel and its prologue gone through instruction by instruction, with the output required to keep its bits.
+
+### F190 — What the tile loop carries besides its matrix multiplies <sub>(v0.7.2)</sub>
+
+**Question.** Per 64-key tile a wave of the int8 P·V kernel executes 64 WMMA, which the method fixes, and about 385 other instructions (449 in all on the commonest path: `grp`, fp16, an interior tile). The prologue is 18 % of a call at 4096 tokens and 8 % at 8771. How much of either can go without changing a bit of the output?
+
+**Result.** Kept in the kernel, each leaving the arithmetic and its order as they were:
+
+- **Staging addresses as base + offset.** Each thread loaded its part of the K, V and scale tiles through its own 64-bit pointer, stepped every tile. The tile's base is the same for the whole wave, so it now sits in scalar registers and each thread adds a 32-bit offset that never changes (the `global_load` form with a scalar base and a vector offset). This needs (head_dim − 1) · N_pad + 48 < 2³², 33.8 million keys at head_dim 128; `i8pv.refusal` sends longer calls to the older objects.
+- **The WMMA seed in registers.** clang rebuilt the 8-register seed constant before the Q·K phase and before the P·V phase of every tile. It is now made once.
+- **One LDS buffer**, with the addresses of the K and V fragments held in registers across the loop instead of formed again every tile.
+- **The row maximum of the seeded scores as an integer max**: they are positive fp32 bit patterns, which order like integers.
+- **Barriers that fence LDS only**: nothing the kernel reads from global memory is written while it runs.
+- **Two forms of the loop.** In one, interior tiles run in groups of 8 with the seed cancel between groups, the barrier sits at the end of a tile, the exchange between a row's two lanes is a register permute, and group scales come from global memory. In the other the cancel test and the barrier sit at the top of each tile, the lane exchange goes through LDS and the group scales come from the tile's staged copy. They compute the same bytes; the fp16 contiguous head_dim 128 objects are faster in the second form and every other object in the first.
+- **No scheduling pass after register allocation** (`-mllvm -disable-post-ra`) for the six head_dim 128 objects in the first form: 0.972 of v0.7.1's time on the 27 280-token bf16 call against 0.981 for the same objects built with the pass. The fp16 contiguous objects in the first form with the flag take 0.960 at 8771 tokens, against 0.939 in the second form without it. The head_dim 64 objects were not measured with the flag and are built without it.
+
+The instruction count did not predict the time. A change that removed instructions was a gain in one object and a loss in another (the group scales from LDS alone were neutral to slower in F188), so each object class took the combination that measured fastest, timed as a whole set against v0.7.1's objects with an A/A twin.
+
+In the prologue, 96 of a thread's 98 divisions (at head_dim 128) became `x * y` with `y ≈ 1 / s`, corrected once on the exact residual: `q = x * y; q += fma(-q, s, x) * y`. With the correctly rounded reciprocal (the K scale and V's tile scale) that is the correctly rounded quotient unless `s` has an all-ones significand; with the hardware reciprocal (V's channel scales) about one quotient in 2.4·10⁷ differs in its last bit in a float32 model, and a code changes only if that quotient also sits on a rounding boundary. Rounding to int8 is `rint` and a saturating byte pack, the lane exchanges stay in registers, V's tile goes to LDS already transposed so each thread ends with two wide loads and stores, and the statistics pass keeps four rows in flight per thread, accumulated in the same order. Against v0.7.1's prologue on the 18 captures and random shapes, NaN and Inf in K and V included: 0 of 2.86·10⁹ K codes and 0 of 2.86·10⁹ V codes differ, and every scale, flag and mean is equal. Without the correction 12 863 K codes and 2 845 V codes move by one, and it is no faster.
+
+Whole calls (prologue and kernel) against v0.7.1, the same inputs interleaved in one process, two runs:
+
+| call | v0.7.1 | v0.7.2 / v0.7.1 | A/A twin |
+|---|---|---|---|
+| Krea2 captures, 8771 tokens, fp16 HND | 11.7 ms | 0.937–0.941 | 0.995–1.001 |
+| the same, bf16 HND | 11.9 ms | 0.937–0.940 | 0.998–1.002 |
+| the same, fp16 NHD | 12.2 ms | 0.964–0.967 | 0.999–1.003 |
+| 4096 tokens, 24 heads, fp16 | 1.42 ms | 0.912–0.934 | 1.003 |
+| 16 384 tokens, 16 heads, fp16 | 13.2 ms | 0.940 | 0.998–1.001 |
+| 27 280 tokens, 56 heads, bf16, fused QKV view | 125.5 ms | 0.967 | 1.000 |
+| captures of 0.15–0.40 ms per call | | 0.81–0.93 | 0.93–1.03 |
+| head_dim 64: 2048–8192 tokens, 16–24 heads, random | 0.29–2.1 ms | 0.87–0.94, median 0.91 | 0.93–1.02 |
+
+The prologue alone takes 0.845 of its v0.7.1 time at 4096 tokens, 0.88 at 8771, 0.925 at 16 384, 0.96 at 27 280 with 56 heads, and 0.72 at head_dim 64. All 252 outputs compared between the two sets of objects are equal bit for bit (the 18 captures and random shapes, fp16 and bf16, HND, NHD, causal, strided and fused views, both head dims), and so are the 880 output hashes of the two packages over the four serving tiers. Two builds that do change the output failed the first comparison, so it can see a difference.
+
+Not kept:
+
+- **256 query rows per block**: 1.04–1.06× the time.
+- **A ninth wave per execution unit**, from a smaller register budget: 1.01–1.03×.
+- **Without the delay hints**: 1.01–1.02×.
+- **Two row groups per wave**: 0.97 at head_dim 64 where the kept set reaches 0.95 on the same shapes; no gain at 128, where it spills.
+- **Skipping tiles whose weights all round to zero**: 0.2–0.6 % faster with different output bits (error within 1.00004× of the kept kernel's).
+- **A byte pack that normalises P instead of rounding it**: up to 9.7× the error.
+
+**Status:** shipped in v0.7.2. The gfx1200 objects are built from the same sources with the same flags and have not been run on that card; the head_dim 64 timings are on random inputs.

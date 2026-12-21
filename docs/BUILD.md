@@ -88,6 +88,11 @@ The eight `attn_i8pv` objects share one body, `kernels/hip/attn_i8pv.h`; each `.
 the same source is ~1.5 % slower with ROCm 10.0's clang 23, which built the other objects. `--check` needs the
 compiler that built the object.
 
+Six of them (head_dim 128: both bf16 objects and both strided objects of `grp` and of `mix`) are compiled with
+`-mllvm -disable-post-ra` on top of the common recipe: their tile loop is faster without clang's scheduling pass
+after register allocation, and the other objects are faster with it (FINDINGS F190). The flag reorders instructions
+and does not change what they compute. The table is `EXTRA_FLAGS` in `tools/build_hsaco.py`.
+
 ### Kernel names before v0.5
 
 [FINDINGS.md](FINDINGS.md), [JOURNEY.md](JOURNEY.md) and the changelog use the old names.

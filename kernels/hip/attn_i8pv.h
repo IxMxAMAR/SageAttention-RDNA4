@@ -42,7 +42,18 @@ typedef int      i32x8 __attribute__((ext_vector_type(8)));
 typedef _Float16 f16x8 __attribute__((ext_vector_type(8)));
 typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 
+// I8PV_RUNS selects between two forms of the tile loop that compute the same bytes. clang schedules them differently
+// and each object takes the one that measured faster (FINDINGS F190):
+//   1: interior tiles in runs of 8 with the seed cancel between runs, the barrier at the end of a tile, the lane
+//      exchanges in registers (v_permlanex16), group scales by scalar load from SK;
+//   0: the cancel test and the barrier at the top of each tile, lane exchanges through LDS, group scales from the
+//      tile's staged LDS copy of SK. The fp16 contiguous head_dim 128 objects.
+#ifndef I8PV_RUNS
+#define I8PV_RUNS (I8PV_STRIDED || I8PV_BF16 || I8PV_HD != 128)
+#endif
 #define BM 128
+// The barriers synchronise LDS only: nothing the kernel reads from global memory is written while it runs.
+#define I8PV_SYNC() __barrier(__CLK_LOCAL_MEM_FENCE)
 #define BN 64
 // I8PV_HD is the head dim: 128, or 64 in the attn_i8pv_*_d64 objects, whose .hip files define it.
 #ifndef I8PV_HD
@@ -108,6 +119,16 @@ __device__ __forceinline__ i32x8 wmma_i8u8(i32x2 a, i32x2 b, i32x8 c) {
 
 template <bool B> struct btag { static constexpr bool v = B; };
 
+// the value of the lane 16 away (the other half of a row's lane pair)
+__device__ __forceinline__ float swap16(float x) {
+#if I8PV_RUNS
+  const unsigned u = __builtin_bit_cast(unsigned, x);
+  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+#else
+  return __shfl_xor(x, 16, 32);
+#endif
+}
+
 // The orthonormal HD-point Hadamard rotation of one Q row, for heads whose K the prologue rotated the same way
 // (Q.K is unchanged; the rotation spreads K's channel outliers over all HD dims before int8). A lane holds dims
 // 16 dt + 8 lh + e: the e and dt bits rotate in registers, the lh bit with the lane 16 away.
@@ -153,9 +174,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
                                           int o_rstride, int o_hstride, int o_bstride
 #endif
                                           ) {
-  __shared__ __attribute__((aligned(16))) uint8_t sK[BN * KSTRIDE];
-  __shared__ __attribute__((aligned(16))) uint8_t sV[HD * VSTRIDE];
-  __shared__ __attribute__((aligned(16))) float sS[BN];
+  // One LDS buffer: the K tile (BN rows of KSTRIDE bytes), then the V tile (HD rows of VSTRIDE), then the tile's BN
+  // key scales. A fragment address is then one per-lane register (ldk, ldv below) plus a small constant.
+  __shared__ __attribute__((aligned(16))) uint8_t sAll[BN * KSTRIDE + HD * VSTRIDE + BN * sizeof(float)];
+  uint8_t* const sK = sAll;
+  float* const sS = (float*)(sAll + BN * KSTRIDE + HD * VSTRIDE);
 
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, lr = lane & 15, lh = lane >> 4;
   const int start_m = blockIdx.x;
@@ -215,38 +238,88 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     qf[dt] = (i32x2){pk4i(v[0], v[1], v[2], v[3]), pk4i(v[4], v[5], v[6], v[7])};
   }
 
-  // ---- K / V tile -> LDS (one buffer: barrier, load, barrier, compute) ----
-  auto stage = [&](int j) {
+  // The LDS fragment bases (4 of K, DT / 2 of V: a ds_load_2addr offset reaches 2040 bytes) held in VGPRs for the
+  // whole tile loop. Computed inside the loop, clang forms 3 of each again every tile.
+  unsigned ldk[4], ldv[DT / 2];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    ldk[q] = (unsigned)(lr * KSTRIDE + 8 * lh + q * 16 * KSTRIDE);
+    asm volatile("" : "+v"(ldk[q]));
+  }
+#pragma unroll
+  for (int q = 0; q < DT / 2; ++q) {
+    ldv[q] = (unsigned)(BN * KSTRIDE + lr * VSTRIDE + 8 * lh + q * 32 * VSTRIDE);
+    asm volatile("" : "+v"(ldv[q]));
+  }
+  // likewise the thread's V staging address and the base of the staged scales
 #if HD == 128
-    const uint8_t* kp = K8 + (bh * N_pad + (size_t)j * BN + (tid >> 2)) * HD + (tid & 3) * 32;
-    const u32x4 kr0 = *(const u32x4*)kp, kr1 = *(const u32x4*)(kp + 16);
-    const uint8_t* vp = V8T + (bh * HD + (tid >> 1)) * N_pad + (size_t)j * BN + (tid & 1) * 32;
-    const u32x4 vr0 = *(const u32x4*)vp, vr1 = *(const u32x4*)(vp + 16);
+  unsigned ldvd = (unsigned)(BN * KSTRIDE + (tid >> 1) * VSTRIDE + (tid & 1) * 32);
+#else
+  unsigned ldvd = (unsigned)(BN * KSTRIDE + (tid >> 2) * VSTRIDE + (tid & 3) * 16);
+#endif
+  asm volatile("" : "+v"(ldvd));
+#if !I8PV_RUNS
+  unsigned lds0 = (unsigned)(BN * KSTRIDE + HD * VSTRIDE);
+  asm volatile("" : "+v"(lds0));
+#endif
+  // ---- K / V tile -> LDS (one buffer: barrier, load, barrier, compute) ----
+  // Each staging address is (tile base, wave-uniform, SGPR pair) + (loop-invariant 32-bit per-thread byte offset,
+  // VGPR): the global_load saddr + voffset form, so no 64-bit per-thread pointer is stepped every tile. The bases
+  // are integers that advance one tile per stage() call (j runs 0, 1, 2, ... over both tile loops); the empty asm
+  // makes each tile's base and offsets opaque (they pass through unchanged), or LSR folds the invariant offset
+  // back into a per-thread pointer. The loads name address space 1 (global), which is what the pointers are.
+  // Needs (HD - 1) * N_pad + 48 < 2^32.
+  typedef const u32x4 __attribute__((address_space(1))) g_u32x4;
+  typedef const f32x4 __attribute__((address_space(1))) g_f32x4;
+#if HD == 128
+  unsigned st_ko = (unsigned)((tid >> 2) * HD + (tid & 3) * 32);
+  unsigned st_vo = (unsigned)(tid >> 1) * (unsigned)N_pad + (unsigned)((tid & 1) * 32);
+#else
+  unsigned st_ko = (unsigned)((tid >> 2) * HD + (tid & 3) * 16);
+  unsigned st_vo = (unsigned)(tid >> 2) * (unsigned)N_pad + (unsigned)((tid & 3) * 16);
+#endif
+  unsigned st_so = (unsigned)(16 * tid);
+  uint64_t st_kb = (uint64_t)(K8 + bh * N_pad * HD);
+  uint64_t st_vb = (uint64_t)(V8T + bh * HD * N_pad);
+  uint64_t st_sb = (uint64_t)(SK + bh * N_pad);
+  auto stage = [&](int j) {
+    uint64_t kbj = st_kb, vbj = st_vb, sbj = st_sb;
+    asm volatile("" : "+s"(kbj));
+    asm volatile("" : "+s"(vbj));
+    asm volatile("" : "+s"(sbj));
+    // the offsets too: a zero-extend hoisted out of the loop is no longer matched as a 32-bit voffset
+    asm volatile("" : "+v"(st_ko));
+    asm volatile("" : "+v"(st_vo));
+    asm volatile("" : "+v"(st_so));
+    st_kb = kbj + BN * HD;
+    st_vb = vbj + BN;
+    st_sb = sbj + BN * sizeof(float);
+#if HD == 128
+    const u32x4 kr0 = *(g_u32x4*)(kbj + st_ko), kr1 = *(g_u32x4*)(kbj + st_ko + 16);
+    const u32x4 vr0 = *(g_u32x4*)(vbj + st_vo), vr1 = *(g_u32x4*)(vbj + st_vo + 16);
     uint8_t* kd = &sK[(tid >> 2) * KSTRIDE + (tid & 3) * 32];
     *(u32x2*)(kd + 0) = kr0.xy;
     *(u32x2*)(kd + 8) = kr0.zw;
     *(u32x2*)(kd + 16) = kr1.xy;
     *(u32x2*)(kd + 24) = kr1.zw;
-    uint8_t* vd = &sV[(tid >> 1) * VSTRIDE + (tid & 1) * 32];
+    uint8_t* vd = sAll + ldvd;
     *(u32x2*)(vd + 0) = vr0.xy;
     *(u32x2*)(vd + 8) = vr0.zw;
     *(u32x2*)(vd + 16) = vr1.xy;
     *(u32x2*)(vd + 24) = vr1.zw;
 #else
     // 64 keys x 64 bytes of K and 64 channels x 64 keys of V: 16 bytes of each per thread
-    const uint8_t* kp = K8 + (bh * N_pad + (size_t)j * BN + (tid >> 2)) * HD + (tid & 3) * 16;
-    const u32x4 kr = *(const u32x4*)kp;
-    const uint8_t* vp = V8T + (bh * HD + (tid >> 2)) * N_pad + (size_t)j * BN + (tid & 3) * 16;
-    const u32x4 vr = *(const u32x4*)vp;
+    const u32x4 kr = *(g_u32x4*)(kbj + st_ko);
+    const u32x4 vr = *(g_u32x4*)(vbj + st_vo);
     uint8_t* kd = &sK[(tid >> 2) * KSTRIDE + (tid & 3) * 16];
     *(u32x2*)(kd + 0) = kr.xy;
     *(u32x2*)(kd + 8) = kr.zw;
-    uint8_t* vd = &sV[(tid >> 2) * VSTRIDE + (tid & 3) * 16];
+    uint8_t* vd = sAll + ldvd;
     *(u32x2*)(vd + 0) = vr.xy;
     *(u32x2*)(vd + 8) = vr.zw;
 #endif
     if (tid < 16)
-      *(f32x4*)&sS[4 * tid] = *(const f32x4*)(SK + bh * N_pad + (size_t)j * BN + 4 * tid);
+      *(f32x4*)&sS[4 * tid] = *(g_f32x4*)(sbj + st_so);
   };
 
   f32x8 acc[DT];
@@ -254,6 +327,10 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   for (int nt = 0; nt < DT; ++nt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[nt][e] = 0.f;
+  // The WMMA seed held in 8 VGPRs for the whole tile loop. As a visible constant clang re-materialises it at each
+  // use (8 moves before phase 1 and 8 before phase 3, every tile); the empty asm hides the constant, not the value.
+  i32x8 seed8 = {MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I};
+  asm volatile("" : "+v"(seed8));
   // A non-finite Q row has a NaN or infinite c_q. Its row sum starts as NaN, so the row comes out NaN as under SDPA
   // (the P bytes cannot carry it).
   float m_i = -INFINITY, l_i = __builtin_isfinite(c_q) ? 0.f : __builtin_nanf(""), bias_i = 0.f, R = -INFINITY;
@@ -273,11 +350,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #else
     constexpr bool tg = false;
 #endif
-    if (j) __syncthreads();
+#if !I8PV_RUNS
+    if (j) I8PV_SYNC();
+#endif
     stage(j);
-    __syncthreads();
-    const uint8_t* const kb = &sK[lr * KSTRIDE + 8 * lh];
-    const uint8_t* const vb = &sV[lr * VSTRIDE + 8 * lh];
+    I8PV_SYNC();
     const float* const skb = &sS[8 * lh];
 
     // ---- phase 1: Q.K, scale, mask, one row max over 64 keys ----
@@ -301,6 +378,10 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       }
       skp[st] = skip;
       if (skip) continue;
+      if (grp || dyn) {
+        sci[st][0] = seed8;
+        sci[st][1] = seed8;
+      } else
 #pragma unroll
       for (int kk = 0; kk < 2; ++kk)
 #pragma unroll
@@ -309,7 +390,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-          const i32x2 a = *(const i32x2*)(kb + (st * 32 + kk * 16) * KSTRIDE + dt * 16);
+          const i32x2 a = *(const i32x2*)(sAll + ldk[st * 2 + kk] + dt * 16);
           sci[st][kk] = wmma_i8(a, qf[dt], sci[st][kk]);
         }
       // two accumulators in flight, without every K fragment hoisted ahead of them
@@ -336,11 +417,18 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
         // (|s| <= 128*127*127 < 2^22).
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
+#if !I8PV_RUNS
+          // the same four floats from the tile's staged copy of SK in LDS (bit copies), not from global memory
+          const float g = *(const float*)(sAll + lds0 + (st * 32 + kk * 16) * sizeof(float));
+#else
           const float g = SK[bh * N_pad + (size_t)j * BN + st * 32 + kk * 16];
+#endif
           gq[st][kk] = c_q * g;
-          float fm = __builtin_bit_cast(float, (int)sci[st][kk][0]);
+          // the seeded scores are positive fp32 bit patterns, which order like the integers they are
+          int im = sci[st][kk][0];
 #pragma unroll
-          for (int e = 1; e < 8; ++e) fm = fmaxf(fm, __builtin_bit_cast(float, (int)sci[st][kk][e]));
+          for (int e = 1; e < 8; ++e) im = max(im, (int)sci[st][kk][e]);
+          const float fm = __builtin_bit_cast(float, im);
           lmax = fmaxf(lmax, (fm - MAGIC_F) * g);
         }
         continue;
@@ -367,7 +455,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
         for (int e = 0; e < 8; ++e) lmax = fmaxf(lmax, sc[st][kk][e]);
     }
-    lmax = fmaxf(lmax, __shfl_xor(lmax, 16, 32));
+    lmax = fmaxf(lmax, swap16(lmax));
     lmax *= c_q;  // c_q > 0, so max(x) * c_q == max(x * c_q); -inf stays -inf
     const float m_new = fmaxf(m_i, lmax);
     const float m_use = (m_new == -INFINITY) ? 0.f : m_new;
@@ -421,7 +509,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       }
     }
     float psum = (float)isum;
-    psum += __shfl_xor(psum, 16, 32);
+    psum += swap16(psum);
     l_i = fmaf(psum, ts, l_i);
     const float tv = ts * fb[j];
     bias_i = fmaf(MAGIC_F, tv, bias_i);
@@ -429,18 +517,25 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     // ---- phase 3: P.V in int32 per 16 channels (seeded), folded into the fp32 output ----
 #pragma unroll
     for (int nt = 0; nt < DT; ++nt) {
-      i32x8 t = {MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I, MAGIC_I};
+      i32x8 t = seed8;
 #pragma unroll
       for (int st = 0; st < 2; ++st)
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-          const i32x2 b = *(const i32x2*)(vb + nt * 16 * VSTRIDE + st * 32 + kk * 16);
+          const i32x2 b = *(const i32x2*)(sAll + ldv[nt / 2] + (nt & 1) * 16 * VSTRIDE + st * 32 + kk * 16);
           t = wmma_i8u8(b, pa[st][kk], t);
         }
 #pragma unroll
       for (int e = 0; e < 8; ++e) acc[nt][e] = fmaf(__builtin_bit_cast(float, (int)t[e]), tv, acc[nt][e]);
       if (nt & 1) __builtin_amdgcn_sched_barrier(0);
     }
+#if I8PV_RUNS
+    // The barrier that fences this tile's LDS reads from the next tile's staging, taken at the end of every tile
+    // (one more per block, after the last tile) instead of at the top of every tile but the first.
+    I8PV_SYNC();
+    // interior tiles: the caller cancels after each run of 8 (see the loops below)
+    if (!BND) return;
+#endif
     // cancel the accumulated seed every 8 tiles, so it cannot grow with N
     if ((j & 7) == 7) {
 #pragma unroll
@@ -452,7 +547,21 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   };
   const int j_int = min(j_hi, CAUSAL ? full : Nk / BN);
   int j = 0;
-#if I8PV_MIX
+#if I8PV_RUNS
+  // Interior tiles in runs that end where (j & 7) == 7 or at j_int, so the tile loop carries one counter and one
+  // compare; the seed cancel runs after a run that ended on a multiple of 8, which is after the same tiles.
+  while (j < j_int) {
+    const int je = min(j_int, (j | 7) + 1);
+    for (; j < je; ++j) iter(btag<false>{}, btag<!I8PV_MIX>{}, j);
+    if (!(j & 7)) {
+#pragma unroll
+      for (int nt = 0; nt < DT; ++nt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[nt][e] -= bias_i;
+      bias_i = 0.f;
+    }
+  }
+#elif I8PV_MIX
   // interior tiles pick their scale kind per tile inside the body (see `dyn`)
   for (; j < j_int; ++j) iter(btag<false>{}, btag<false>{}, j);
 #else

@@ -453,6 +453,15 @@ def test_i8pv_strict_raises_on_a_refusal():
         _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=True)
 
 
+@pytest.mark.parametrize("head_dim, n_ok", [(128, 33818624), (64, 68174080)])
+def test_i8pv_refuses_keys_past_the_32_bit_v_offset(head_dim, n_ok):
+    # the kernels read a head's V8T at base + 32-bit offset, so (head_dim - 1) * N_pad + 48 has to stay under 2^32
+    from sageattention.sk1_backend import i8pv
+    q = torch.empty(1, 1, 1, head_dim, dtype=torch.float16)
+    assert i8pv.refusal(q, q.expand(1, 1, n_ok, head_dim), 1.0) is None
+    assert i8pv.refusal(q, q.expand(1, 1, n_ok + 1, head_dim), 1.0) == "i8pv_long"
+
+
 def test_i8pv_switch_off():
     code = """
         import torch

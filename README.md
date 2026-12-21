@@ -17,6 +17,15 @@ which this package builds on and falls back to, it is 1.2–1.4× faster on non-
 its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.4× faster non-causal and
 2.6–3.2× faster causal. Calls too short to gain from int8 are handed to SDPA.
 
+## What's new in v0.7.2
+
+- **The default kernels are faster with the same output bits.** Against v0.7.1 a whole call takes
+  0.94 of the time at Krea2's 8771 tokens (fp16 and bf16), 0.97 in NHD and on a 27 280-token fused
+  call, 0.91–0.93 at 4096 tokens, and about 0.91 at head_dim 64. The comparisons with PR #368,
+  comfy-kitchen and SDPA further down were measured before this and are not updated.
+- The output is bit-identical to v0.7.1 on all 18 real captures and every other shape tested.
+- The first full release with the head_dim 64 kernels of the v0.7.1 pre-release, described next.
+
 ## What's new in v0.7.1 (pre-release)
 
 - **head_dim 64 on the int8 P·V kernels** (SDXL, SD3.5, video models). Relative error 0.010–0.015
@@ -343,7 +352,8 @@ layers to it. A call it does not take (other dtypes, a per-channel scale, K or N
   to hand-written kernels that beat it, including the dead ends.
 - [docs/FINDINGS.md](docs/FINDINGS.md): every finding, confirmed or refuted, with its numbers.
   F174 is how v0.6 caught up with comfy-kitchen, F182 the rotation that made it more accurate, F175
-  the fp8 linear layer, F176 why K is always smoothed, F185 why short calls go to SDPA.
+  the fp8 linear layer, F176 why K is always smoothed, F185 why short calls go to SDPA, F190 what
+  made v0.7.2 faster without changing a bit.
 - [docs/METHOD.md](docs/METHOD.md): how measurements were taken, and the mistakes that shaped
   those rules.
 

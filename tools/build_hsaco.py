@@ -17,6 +17,10 @@ headers.
 the file names `sageattention.sk1_backend` loads for a gfx1200 device. The sources and flags are
 identical; only the target changes.
 
+Six head_dim 128 attn_i8pv objects take `-mllvm -disable-post-ra` on top of the recipe (`EXTRA_FLAGS`):
+their tile loop is faster without clang's scheduling pass after register allocation. The flag changes the
+order of instructions, not what they compute.
+
 The shipped objects, one per source in `kernels/hip/`:
 
     attn_fp8qk_f16             fp16 Q/O, fp8 Q.K, contiguous HND
@@ -86,6 +90,9 @@ SHIPPED = ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_
            "attn_i8pv_grp_f16_d64", "attn_i8pv_grp_f16_strided_d64", "attn_i8pv_grp_bf16_d64",
            "attn_i8pv_grp_bf16_strided_d64", "attn_i8pv_mix_f16_d64", "attn_i8pv_mix_f16_strided_d64",
            "attn_i8pv_mix_bf16_d64", "attn_i8pv_mix_bf16_strided_d64", "kv_prologue_i8pv_d64")
+EXTRA_FLAGS = {name: ("-mllvm", "-disable-post-ra") for name in (
+    "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
+    "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided")}
 
 
 def exe(name):
@@ -140,7 +147,7 @@ def build(llvm_bin, name, out_dir, arch):
         obj = os.path.join(tmp, name + ".o")
         steps = [
             [clang, "-x", "hip", "--offload-arch=" + arch, "--cuda-device-only", "-O3", "-c",
-             "-o", obj, src],
+             *EXTRA_FLAGS.get(name, ()), "-o", obj, src],
             [bundler, "--type=o", "--unbundle", "--targets=hip-amdgcn-amd-amdhsa--" + arch,
              "--input", obj, "--output", hsaco],
         ]

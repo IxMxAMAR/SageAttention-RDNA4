@@ -11,7 +11,8 @@ split a call's heads leave two partly idle tails.
 
 Contract: fp16 or bf16, head_dim 128 or 64 (the `_d64` objects), sm_scale > 0, q a logical (B, H, Nq, D) view and
 k/v (B, H, Nk, D) views that `strided_view_reason` accepts, N_pad >= D + 2 + 2 * N_pad / 64 for N_pad = Nk rounded up
-to 64 (Nk >= 129 at head_dim 128, Nk >= 65 at 64), and Nq == Nk for a causal call. Nq may be anything from 1.
+to 64 (Nk >= 129 at head_dim 128, Nk >= 65 at 64), (D - 1) * N_pad + 48 < 2^32 (the kernels address a head's V8T as
+a base plus a 32-bit offset: 33.8M keys at head_dim 128), and Nq == Nk for a causal call. Nq may be anything from 1.
 """
 from __future__ import annotations
 
@@ -46,6 +47,8 @@ def refusal(q, k, sm_scale):
     n_pad = (int(k.size(2)) + BN - 1) // BN * BN
     if n_pad < q.size(-1) + 2 * (n_pad // BN) + 2:
         return "i8pv_short"
+    if (q.size(-1) - 1) * n_pad + 48 >= 1 << 32:
+        return "i8pv_long"
     return None
 
 
