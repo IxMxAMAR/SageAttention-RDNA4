@@ -212,9 +212,9 @@ Download the wheel for your PyTorch from [Releases](../../releases) and install 
 environment that runs your models. For ComfyUI that means ComfyUI's own venv. Close ComfyUI first.
 
 ```
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.9-cp312-cp312-win_amd64.whl       # PyTorch 2.13
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.9-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.9-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-cp312-cp312-win_amd64.whl       # PyTorch 2.13
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
 ```
 
 `python -c "import torch; print(torch.__version__)"` tells you which PyTorch you have. The kernels
