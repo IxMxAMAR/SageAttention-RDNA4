@@ -648,7 +648,12 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     lmax = fmaxf(lmax, swap16(lmax));
     lmax *= c_q;  // c_q > 0, so max(x) * c_q == max(x * c_q); -inf stays -inf
     const float m_new = fmaxf(m_i, lmax);
+#if I8PV_MASK
+    // a row that has seen no key yet: so low a reference that its first visible tile moves the frame, however low it scores
+    const float m_use = (m_new == -INFINITY) ? -1e30f : m_new;
+#else
     const float m_use = (m_new == -INFINITY) ? 0.f : m_new;
+#endif
     // this tile's reference: its own row max, clamped 60 below the running max
     const float r_t = fmaxf(lmax, m_use - 60.f);
     m_i = m_new;
@@ -810,7 +815,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       // null here: the test keeps clang from hoisting the loads above the loop, where they hold 7 more VGPRs for the
       // whole kernel. The strided objects are 0.6-2 % faster with it, the contiguous ones 0.6-0.9 % faster without
       // (kernel time, A/A within 0.3 %).
-#if I8PV_STRIDED
+#if I8PV_MASK
+      // a row that may attend to no key is 0, as under SDPA (l_i is 0 there, and > 0 or NaN for any other row)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) o[e] = (qo_t)(acc[nt][e] * inv * vsv[e] + (l_i != 0.f ? VMEAN[bh * HD + d0 + e] : 0.f));
+#elif I8PV_STRIDED
 #pragma unroll
       for (int e = 0; e < 8; ++e) o[e] = (qo_t)(acc[nt][e] * inv * vsv[e] + (VMEAN ? VMEAN[bh * HD + d0 + e] : 0.f));
 #else

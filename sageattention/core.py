@@ -165,6 +165,10 @@ else:
 #: less time on gfx12 than the int8 P.V kernels, whose quantization and launches cost more than the attention itself,
 #: and it is exact (F185, F192). `SAGEATTN_SDPA_SHORT=0` keeps those calls on the int8 paths.
 SDPA_SHORT = os.environ.get("SAGEATTN_SDPA_SHORT", "").strip().lower() not in ("0", "false", "no", "off")
+#: So do calls with fewer query rows than this, however many keys, heads or batches they have: quantizing K and V costs the
+#: same for one row as for thousands. The first is for plain calls, the second for masked and causal ones. SDPA itself got
+#: faster with torch 2.14 / ROCm 10.1 (F198).
+SDPA_ROWS = (1024, 1024) if tuple(int(x) for x in torch.__version__.split(".")[:2]) >= (2, 14) else (512, 192)
 
 from typing import Any, List, Literal, Optional, Tuple, Union
 
@@ -190,8 +194,11 @@ def _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask=None):
     """torch SDPA in the caller's layout (`HND` or `NHD`)."""
     hd = 1 if tensor_layout == "HND" else 2
     qh, kh, vh = (t if hd == 1 else t.transpose(1, 2) for t in (q, k, v))
-    if attn_mask is not None and attn_mask.dtype not in (torch.bool, q.dtype):
-        attn_mask = attn_mask.to(q.dtype)
+    if attn_mask is not None:
+        if attn_mask.is_floating_point() and attn_mask.dtype != q.dtype:      # an integer mask is SDPA's to refuse
+            attn_mask = attn_mask.to(q.dtype)
+        if attn_mask.dim() and attn_mask.size(-1) == 1:      # SDPA reads past the end of a mask with one key column
+            attn_mask = attn_mask.expand(*attn_mask.shape[:-1], k.size(3 - hd)).contiguous()
     out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_mask, is_causal=is_causal, scale=sm_scale,
                                          enable_gqa=q.size(hd) != k.size(hd))
     return out if hd == 1 else out.transpose(1, 2).contiguous()
@@ -512,6 +519,8 @@ def sageattn_qk_int8_pv_gfx12_native(
       not affect the default return_lse=False fast path.
     """
 
+    if kwargs.get("attn_mask") is not None:
+        raise NotImplementedError("this kernel takes no attn_mask; call sageattn")
     if qk_quant_gran not in {"per_warp", "per_thread"}:
         raise ValueError("qk_quant_gran must be either 'per_warp' or 'per_thread'.")
     value_dtype_normalized, pv_accum_dtype, smooth_v, fp8_value_scale_max = (
@@ -1121,8 +1130,9 @@ def sageattn(
     - ``num_qo_heads`` must be divisible by ``num_kv_heads``.
     - The tensors `q`, `k`, and `v` must have the dtype ``torch.float16`` or ``torch.bfloat16``
     - All tensors must be on the same cuda device.
-    - On gfx12, a call below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D) without ``return_lse`` runs
-      PyTorch's SDPA, which is faster there and exact; ``SAGEATTN_SDPA_SHORT=0`` keeps it on the int8 paths.
+    - On gfx12, a call below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D) or with few query rows (below 1024 with torch 2.14
+      or newer; before that 512, and 192 with a mask or ``is_causal``) and without ``return_lse`` runs PyTorch's SDPA,
+      which is faster there and exact; ``SAGEATTN_SDPA_SHORT=0`` keeps it on the int8 paths.
 
     sk1_backend : Optional[bool]
         Control the **prebuilt SK1 backend** on the gfx12 path.  Default: ``None``, which reads the
@@ -1178,19 +1188,19 @@ def sageattn(
     attn_mask : Optional[torch.Tensor]
         A mask that broadcasts to ``[batch_size, num_heads, qo_len, kv_len]`` in either layout: bool (``True``: the key
         takes part) or a float added to the scores.  Not with ``is_causal``.  On gfx12 the int8 P.V objects serve it,
-        and SDPA a call they do not take.  A row that may attend to no key gets the mean of its head's V.
+        and SDPA a call they do not take.  A row that may attend to no key is 0, as under SDPA.
     """
         
     arch = _device_arch(q.device.index)
     if attn_mask is not None and is_causal:
         raise ValueError("pass attn_mask or is_causal=True, not both")      # SDPA takes both without saying what it does
+    if attn_mask is not None and (return_lse or tensor_layout not in ("HND", "NHD")):
+        raise NotImplementedError("sageattn takes no attn_mask with return_lse or this layout")
     if attn_mask is not None and not arch.startswith("gfx12"):
         return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
     if arch.startswith("gfx12"):
         # A masked call runs the int8 P.V kernels or SDPA, nothing else: PR #368's kernels and the older SK1 objects
         # take no mask, and dropping one would return silently wrong output.
-        if attn_mask is not None and (return_lse or tensor_layout not in ("HND", "NHD")):
-            raise NotImplementedError("sageattention's gfx12 kernels take no attn_mask with return_lse or this layout")
         # K is always smoothed, whatever the caller asks. Subtracting the per-head key mean is exact
         # (it moves every score of a row by one constant, which softmax ignores) and costs under 1 %,
         # while int8 K without it loses layers whose keys share one direction: Krea2's first block goes
@@ -1199,7 +1209,7 @@ def sageattn(
         sdpa_ok = not return_lse and tensor_layout in ("HND", "NHD")
         # The quantised kernels have no backward pass, so their output carries no grad_fn. A call that wants
         # gradients goes to SDPA, as the short calls already do, instead of silently returning none.
-        if sdpa_ok and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+        if sdpa_ok and torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (q, k, v, attn_mask)):
             return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         # an empty batch, head or sequence has nothing to launch; SDPA returns the empty output
         if sdpa_ok and (q.numel() == 0 or k.numel() == 0):
@@ -1207,7 +1217,8 @@ def sageattn(
         if SDPA_SHORT and sdpa_ok and q.dtype in (torch.float16, torch.bfloat16):
             hd = 1 if tensor_layout == "HND" else 2
             nq, nk = q.size(3 - hd), k.size(3 - hd)
-            if q.size(0) * q.size(hd) * nq * nk * q.size(3) < 3 * 2 ** 30 and not (is_causal and nq != nk):
+            short = q.size(0) * q.size(hd) * nq * nk * q.size(3) < 3 * 2 ** 30 or nq < SDPA_ROWS[is_causal or attn_mask is not None]
+            if short and not (is_causal and nq != nk):
                 return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         fast_path_keys = {"value_dtype", "smooth_k", "qk_quant_gran", "pv_accum_dtype", "smooth_v"}
         # ------------------------------------------------------------------ prebuilt SK1

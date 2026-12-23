@@ -15,7 +15,8 @@ Against the gfx12 port in [SageAttention PR #368](https://github.com/thu-ml/Sage
 which this package builds on and falls back to, it is 1.2–1.4× faster on non-causal attention and
 1.6–2.4× faster on causal attention, in fp16 and bf16, measured over the full call, with a third of
 its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.5× faster non-causal and
-2.8–3.4× faster causal. Calls too short to gain from int8 are handed to SDPA.
+2.8–3.4× faster causal with PyTorch 2.13. PyTorch 2.14 and 2.15 have a faster SDPA of their own: against 2.15's it
+is 2.1–2.2× faster from 8771 tokens and 1.6× at 4096. Calls too short to gain from int8 are handed to SDPA.
 
 ## What's new in v0.8
 
@@ -25,8 +26,9 @@ its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.5×
 - **Kernels for every head size up to 256.** SD1.5 (40, 80, 160), PixArt (72), HunyuanDiT (88) and 256-wide
   heads now run the int8 kernels instead of PR #368's path. [Every size against comfy-kitchen](#every-head-size).
 - **The output at head_dim 64 and 128 is unchanged** from v0.7.2.
-- **The limit under which short calls go to SDPA** is now 3·2³⁰ multiply-adds at every head size (it was
-  2³¹, and 2³² at head_dim 64).
+- **Short calls go to SDPA more accurately**: below 3·2³⁰ multiply-adds at every head size (it was 2³¹, and 2³² at
+  head_dim 64), and with few query rows, where SDPA was up to 4× faster. The number of rows depends on the PyTorch
+  version, because SDPA got much faster in 2.14.
 - **A wheel for Python 3.13** (PyTorch 2.13).
 
 ## What's new in v0.7.2
@@ -112,7 +114,7 @@ causal mode. In a full Krea2 render with v0.6 the two took the same time per ste
 
 This package's time divided by comfy-kitchen 0.2.43's (**below 1 means this package is faster**), whole calls
 of 2048, 4096 and 9000 tokens in fp16 and bf16 on random inputs, lowest to highest of the six; and the median
-relative error of each against fp64 attention, on 24 random inputs and on 13 real Krea2 and Klein captures cut
+relative error of each against fp64 attention, on 12 random inputs and on 13 real Krea2 and Klein captures cut
 to that width, each in fp16 and bf16 (F193).
 
 | head_dim | time, NHD as ComfyUI passes it | time, contiguous HND | error, random: this / comfy-kitchen | error, real: this / comfy-kitchen |
@@ -166,8 +168,8 @@ means faster. B=1, H=48, D=128, contiguous HND, median of 15 interleaved repetit
 | 16384 | 0.80 | 0.50 | 0.80 | 0.49 |
 
 MiniMax-H3's fused-QKV views (bf16, H=56): 0.76 / 0.77 / 0.80 at N = 27 280 / 31 248 / 61 488.
-Against PyTorch SDPA the full call is 2.2–2.5× faster non-causal, 2.8–3.4× causal and 2.6–2.6× on
-H3's views.
+Against PyTorch SDPA the full call is 2.2–2.5× faster non-causal, 2.8–3.4× causal and 2.6× on
+H3's views (PyTorch 2.13).
 
 ### In a real render
 
@@ -318,7 +320,7 @@ PR #368's. At any other head_dim PR #368's is next.
 
 | environment variable | effect |
 |---|---|
-| `SAGEATTN_SDPA_SHORT` unset | default: calls below 3·2³⁰ multiply-adds run PyTorch's SDPA |
+| `SAGEATTN_SDPA_SHORT` unset | default: calls below 3·2³⁰ multiply-adds, or with fewer than 1024 query rows, run PyTorch's SDPA (PyTorch 2.13: 512 rows, 192 with a mask or causal) |
 | `SAGEATTN_SDPA_SHORT=0` | keep them on the int8 paths |
 | `SAGEATTN_SK1_BACKEND` unset | default: use the kernels where they apply, fall back silently elsewhere |
 | `SAGEATTN_SK1_BACKEND=0` | never use them |
@@ -422,8 +424,8 @@ layers to it. A call it does not take (other dtypes, a per-channel scale, K or N
   are head_dim 128 only. The speeds at the sizes added in v0.8 are on random inputs. At head_dim 64, fp16 calls of
   exactly 2048 or 4096 tokens take 1.03–1.32× the time of PR #368's fp16 fast path, which has 2.7× the error (F189).
 - A mask with a different bias for every score is up to 6 % slower than comfy-kitchen (head_dim 128, 8771 tokens). The
-  masked calls were measured on random inputs. A query row whose mask hides every key gets the mean of V, where PyTorch
-  gives NaN.
+  masked calls were measured on random inputs. Hidden keys still count in the K mean and the V scales, so padding with
+  values far larger than the real ones costs accuracy.
 - A causal call with unequal query and key lengths runs PR #368's path.
 - comfy-kitchen is still a little more accurate on one of the 18 captures in fp16 and two in bf16.
 - The int8 P·V objects are built with ROCm 10.1's compiler, the older objects with ROCm 10.0's; both

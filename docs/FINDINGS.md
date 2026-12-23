@@ -1841,7 +1841,7 @@ The int8 P·V kernel at the head dims other models use, measured on real head_di
 
 **Question.** F189 and F190 had only random inputs at head_dim 64. What are the error and the time on real ones?
 
-**Result.** 75 captures from a MiniMax-H3 video VAE decode, the H3 image VAE and SDPose (a Stable Diffusion UNet), the calls with at least 65 keys. Relative error against fp64 attention, median, fp16 / bf16:
+**Result.** 42 captures from a MiniMax-H3 video VAE decode, the H3 image VAE and SDPose (a Stable Diffusion UNet), the calls with at least 65 keys. Relative error against fp64 attention, median, fp16 / bf16:
 
 | | this kernel | PR #368 | comfy-kitchen |
 |---|---|---|---|
@@ -1857,7 +1857,7 @@ An H3 VAE decode of 22 frames at 768×512 takes 1.371 s with SDPA, 1.316 s with 
 
 **Question.** Short calls go to SDPA below 2³¹ multiply-adds (2³² at head_dim 64), limits measured before F190 made the kernels faster. Where do they cross now, at every head dim?
 
-**Result.** Each call alone with the device synchronized, NHD in and out, median of 30 paired ratios, 5 to 20 heads, A/A twins mostly within 5 %. Kernel time over SDPA time (below 1 means the kernel is faster), the range over fp16, bf16 and two head counts:
+**Result.** Each call alone with the device synchronized, NHD in and out, median of 30 paired ratios, 6 to 20 heads, A/A twins mostly within 5 %. Kernel time over SDPA time (below 1 means the kernel is faster), the range over fp16, bf16 and two head counts:
 
 | B·H·Nq·Nk·D | 2^30.25 | 2^30.75 | 2^31.2 | 2^31.6 | 2^32 | 2^32.5 |
 |---|---|---|---|---|---|---|
@@ -1909,7 +1909,7 @@ A/A twins in the timing runs: 126 of 144 within 3 %, all within 0.98–1.11. The
 
 **Question.** At the true width the first kernels for 48, 80 and 96 had 1.05–1.23× comfy-kitchen's error. Why, and what does closing it cost?
 
-**Result.** comfy-kitchen pads 48 to 64 and 80 and 96 to 128 before it rotates Q and K, so its Q·K sums the same information over more int8 channels, each with independent rounding: more channels, less noise. The P·V product gains nothing from padding. So only Q and K are padded, to 64 or 128, and rotated there; V and the output keep the true width. The error on random inputs falls to 0.99–1.03× comfy-kitchen's and on real captures to 0.88–0.91×, and the kernels stay faster than comfy-kitchen, whose P·V runs at the padded width too. 160 and 192 were already below comfy-kitchen's error and stay as they are.
+**Result.** comfy-kitchen pads 48 to 64 and 80 and 96 to 128 before it rotates Q and K, so its Q·K sums the same information over more int8 channels, each with independent rounding: more channels, less noise. The P·V product gains nothing from padding. So only Q and K are padded, to 64 or 128, and rotated there; V and the output keep the true width. The error on random inputs falls to 0.99–1.03× comfy-kitchen's and on real captures to 0.85–0.89×, and the kernels stay faster than comfy-kitchen, whose P·V runs at the padded width too. 160 and 192 were already below comfy-kitchen's error and stay as they are.
 
 **Status:** shipped in v0.8.0.
 
@@ -1925,7 +1925,7 @@ A/A twins in the timing runs: 126 of 144 within 3 %, all within 0.98–1.11. The
 
 **Question.** The kernels refused every masked call, so ComfyUI ran those on PyTorch's attention, 2.2–2.8× slower than comfy-kitchen, which takes masks. What does a mask cost in this kernel?
 
-**Result.** Close to nothing where it says 0 or -inf. One launch reads the mask and sorts it into tiles of 16 query rows by 64 keys: seen in full, not seen at all, or mixed. The attention kernel reads one 8-byte word per tile and 128-row block. A tile no row of the block sees is skipped, K and V loads included; a wave that does not see a tile does nothing on it; one that sees it in full runs the unmasked path; only mixed tiles set the hidden keys' scores to -inf before the row maximum. With real masks nearly every tile is one of the first two kinds. The mask may be bool or additive, may repeat over the batch, the heads or the rows (read once then), and an all-true one gives the bits of the unmasked call.
+**Result.** Close to nothing where it says 0 or -inf. One launch reads the mask and sorts it into tiles of 16 query rows by 64 keys: seen in full, not seen at all, or mixed. The attention kernel reads one 8-byte word per tile and 128-row block. A tile no row of the block sees is skipped, K and V loads included; a wave that does not see a tile does nothing on it; one that sees it in full runs the unmasked path; only mixed tiles set the hidden keys' scores to -inf before the row maximum. With real masks nearly every tile is one of the first two kinds. The mask may be bool or additive, may repeat over the batch, the heads or the rows (read once then), and an all-true one gives the bits of the unmasked call. A row that may see no key is 0, as under SDPA.
 
 fp16 NHD calls, median paired ratio of ten rounds, A/A twins within 5.5 %, lowest to highest of seven shapes (head_dim 64 to 256, 4352 and 8771 tokens, and cross-attention from 8000 and 12 000 queries to 1024 and 512 keys; the bias on the five self-attention ones):
 
@@ -1941,6 +1941,7 @@ Relative error against fp64 attention on eleven kinds of mask, three shapes, fou
 - **One tile body, not two.** Sending mixed tiles to the tail body inside the same loop spilled 33–309 registers; as the per-token path with the mask applied to its scores, nothing spills up to head_dim 192.
 - **Rows in chunks.** A bias per score is 154 MB at 8771 tokens, and with the heads one after another it came from memory once per head: 24.2 ms, against 11.7 without a mask. Every head now takes 16 row blocks before any head takes the next 16, so the heads share it in the cache: 17.1 ms, and 15.4 without a test that was redundant there. comfy-kitchen takes 14.3.
 - Touching the next tile's bias one tile early did not help.
+- **A row's frame starts at the first tile it sees.** A row whose first tiles are hidden, in a wave where another row sees them, first started its running reference at 0. If every score it saw later was below about -50, its P bytes lost their precision, and below about -123 all of them. The reference now starts below any score.
 
 **Status:** shipped in v0.8.0.
 
@@ -1963,3 +1964,48 @@ Less matrix work needs cheaper products. On 12 real Krea2 and Klein captures the
 The basis itself has to be computed per head and applied to Q and K. At equal error that leaves an estimated 5 % of a call. Of the error that is left, Q, K, P and V rounding each cause about the same share (0.37, 0.48, 0.40 and 0.55 of the total alone), so no single change halves it; feeding each key's rounding error of V into the next key gave 0.52 instead of 0.55.
 
 **Status:** not built. Large gains on dense calls need an approximation that skips keys, not a better exact kernel.
+
+### F198 — Few query rows, and PyTorch 2.14's faster SDPA <sub>(v0.8)</sub>
+
+**Question.** F192's limit counts multiply-adds. Does it hold for calls with few query rows and many keys, for many short sequences, and with PyTorch 2.14 and 2.15?
+
+**Result.** No to all three. Quantizing K and V costs the same for 64 query rows as for 8000, so what decides is the number of rows. Kernel time over SDPA time at 48 heads, head_dim 128 and 12 000 keys, NHD in and out, median of nine paired ratios (Adrenalin 26.12.1; below 1 means the kernel is faster):
+
+| query rows | 64 | 128 | 256 | 512 | 768 | 1024 | 1536 |
+|---|---|---|---|---|---|---|---|
+| 2.13 / ROCm 10.0 | 4.03 | 2.39 | 1.47 | 1.39 | 1.10 | 0.92 | 0.69 |
+| 2.13, bool mask | 2.12 | 1.33 | 0.71 | 0.75 | 0.56 | 0.48 | 0.64 |
+| 2.14 / ROCm 10.1 | 3.89 | 3.97 | 2.83 | 1.70 | 1.27 | 1.05 | 0.84 |
+| 2.15 / ROCm 10.2 | 4.26 | 3.96 | 3.02 | 1.72 | 1.23 | 1.06 | 0.85 |
+| 2.15, bool mask | 3.98 | 1.23 | 2.78 | 1.74 | 1.30 | 1.11 | 0.91 |
+
+The other shapes (head_dim 40 to 160, 12 and 48 heads, 2048 keys, 16 batches of short sequences) cross at 400 to 800 rows with 2.13, 130 to 260 with a mask or causal, and at 800 to 1500 with 2.14 and 2.15. The kernels take the same time under all three; SDPA got faster. At 48 heads and head_dim 128, SDPA with 2.15 against 2.13, and what is left of the kernels' lead, bf16:
+
+| tokens | 2048 | 4096 | 8771 | 16 384 |
+|---|---|---|---|---|
+| SDPA, ms, 2.13 → 2.15 | 1.55 → 1.13 | 6.19 → 4.67 | 28.3 → 24.3 | 96.1 → 82.4 |
+| kernel faster than SDPA, 2.13 → 2.15 | 1.56 → 1.20× | 2.17 → 1.63× | 2.63 → 2.14× | 2.63 → 2.23× |
+
+**Status:** shipped in v0.8.0: besides F192's limit, calls below 1024 query rows run SDPA with PyTorch 2.14 or newer; with older versions those below 512, or 192 with a mask or causal.
+
+### F199 — Skipping keys in MiniMax-H3 <sub>(v0.8)</sub>
+
+**Question.** At 37 731 tokens most of a query's weight sits on few keys. How many tiles of 128 query rows by 64 keys can be left out before the added error reaches the int8 rounding error the kernel already has, and can they be found cheaply?
+
+**Result.** An emulation on 15 captures (steps 0, 3, 4 and 7 of 8, four of the 50 blocks, seven heads each, eight blocks of rows), one error budget for the whole layer. Tiles skipped at an added error equal to the kernel's own:
+
+| which tiles | tokens in raster order | in 4×4×4 blocks of the video grid |
+|---|---|---|
+| the exact error of leaving each out is known | 27.1 % | 32.6 % |
+| the exact weight of each tile is known | 23.7 % | 29.0 % |
+| predicted from the mean query of 4 rows and the mean key of 16 | 9.6 % | 10.3 % |
+
+- Reordering the tokens into small space-time blocks, which costs nothing at run time if done once, helps by a fifth.
+- Replacing a skipped tile with averaged keys and values adds 1.5 points for one average per 16 keys and 3 for one per 4: not worth their cost.
+- Exact scores of 4, 8 or 16 of the 128 rows are no way out: on two of four captures no tile could be skipped by them, on the others fewer than with the exact weights. A single row can put real weight on a tile the other rows ignore, and a sample misses it.
+- The tile weights of the previous step find 23 % on the next one, and 10 % three steps later.
+- Step 0 is the densest: 11–25 % even with the exact weights.
+
+A sampler of 8 steps would have to refresh the weights every other step, which leaves about 1.1× on attention for an error about 1.4× as large.
+
+**Status:** not built.

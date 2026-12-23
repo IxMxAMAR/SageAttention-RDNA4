@@ -148,8 +148,8 @@ def test_int8_is_the_fp16_default():
 
 
 def test_short_calls_go_to_sdpa():
-    # Below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D) a call is PyTorch's SDPA, bit for bit; calls from there up stay on
-    # the kernels.
+    # Below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D), or with few query rows, a call is PyTorch's SDPA, bit for bit; other
+    # calls stay on the kernels.
     code = """
         import torch
         import torch.nn.functional as F
@@ -171,10 +171,19 @@ def test_short_calls_go_to_sdpa():
         d64 = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
         q, k, v = r(1, 12, 2048, 64), r(1, 12, 2048, 64), r(1, 12, 2048, 64)
         d64_at_bar = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
-        print("RESULT", cross, nhd, below, at_bar, d64, d64_at_bar)
+        # above the bar with few query rows: SDPA below SDPA_ROWS, the kernels from there
+        from sageattention.core import SDPA_ROWS
+        rows = []
+        for nq in (SDPA_ROWS[0] - 1, SDPA_ROWS[0]):
+            q, k, v = r(1, 48, nq, 128), r(1, 48, 6000, 128), r(1, 48, 6000, 128)
+            rows.append(torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v)))
+        m = torch.rand(SDPA_ROWS[1] - 1, 6000, device="cuda") > 0.2
+        q = r(1, 48, SDPA_ROWS[1] - 1, 128)
+        rows.append(torch.equal(sageattn(q, k, v, attn_mask=m), F.scaled_dot_product_attention(q, k, v, attn_mask=m)))
+        print("RESULT", cross, nhd, below, at_bar, d64, d64_at_bar, *rows)
     """
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "True", "False", "True", "False"]
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False"] * 6
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "True", "False", "True", "False", "True", "False", "True"]
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False"] * 9
 
 
 def test_int8_switch_off_gives_the_fp8_kernel():
@@ -540,8 +549,8 @@ def test_i8pv_a_mask_that_hides_nothing_changes_nothing(head_dim, dtype):
         assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=m, sk1_i8pv=True), out)
 
 
-def test_i8pv_masked_keys_do_not_reach_the_output():
-    # what a hidden key holds must not matter, and a row that sees no key gets the mean of its head's V, not a NaN
+def test_i8pv_hidden_keys_and_rows_without_a_key():
+    # a hidden key takes no part in the attention, and a row that sees no key is 0, as under SDPA
     q, k, v = _rand_qkv(1, 4, 900, seed=4)
     m = torch.ones(1, 1, 900, 900, dtype=torch.bool, device="cuda")
     m[..., 300:500] = False
@@ -552,7 +561,23 @@ def test_i8pv_masked_keys_do_not_reach_the_output():
     ref = F.scaled_dot_product_attention(q.double(), k[:, :, keep].double(), v[:, :, keep].double())
     rows = torch.arange(900, device="cuda") != 17
     assert _rel_rms(out[:, :, rows], ref[:, :, rows]) < 0.03
-    assert torch.allclose(out[:, :, 17].float(), v.float().mean(2), atol=2e-3)
+    assert not out[:, :, 17].any() and not F.scaled_dot_product_attention(q, k, v, attn_mask=m)[:, :, 17].any()
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_i8pv_mask_low_scores_after_a_hidden_tile(dtype, head_dim):
+    # every other row sees no key of the first tile and only low scores after it: its frame has to start at the first tile
+    # it sees, not at 0 (softmax does not change with the bias, so neither may the error)
+    q, k, v = _rand_qkv(1, 8, 1000, seed=6, dtype=dtype, head_dim=head_dim)
+    ref = None
+    for bias in (0.0, -60.0, -200.0, -5000.0):
+        m = torch.full((1000, 1000), bias, device="cuda", dtype=dtype)
+        m[1::2, :64] = float("-inf")
+        if ref is None:
+            ref = F.scaled_dot_product_attention(q.double(), k.double(), v.double(), attn_mask=m.double())
+        out = _sageattn()(q, k, v, tensor_layout="HND", attn_mask=m, sk1_i8pv=True)
+        assert _rel_rms(out[:, :, 1::2], ref[:, :, 1::2]) < 0.03 and _rel_rms(out[:, :, ::2], ref[:, :, ::2]) < 0.03, bias
 
 
 def test_masked_calls_never_drop_the_mask():
@@ -567,8 +592,16 @@ def test_masked_calls_never_drop_the_mask():
     wide = [torch.randn(1, 2, 600, 320, device="cuda", dtype=torch.float16) for _ in range(3)]
     mw = torch.arange(600, device="cuda") < 400
     assert torch.equal(sa(*wide, tensor_layout="HND", attn_mask=mw), F.scaled_dot_product_attention(*wide, attn_mask=mw))
+    one = torch.rand(1, 1, 300, 1, device="cuda") > -1      # one column for every key
+    assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=one, sk1_backend=False), F.scaled_dot_product_attention(q, k, v))
     with torch.enable_grad():
         assert sa(q.clone().requires_grad_(), k, v, tensor_layout="HND", attn_mask=m).requires_grad
+        assert sa(q, k, v, tensor_layout="HND", attn_mask=torch.zeros(300, 300, device="cuda", dtype=q.dtype, requires_grad=True)).requires_grad
+    for backend in (None, False):      # 0 / 1 integers are not a bias
+        with pytest.raises(RuntimeError):
+            sa(q, k, v, tensor_layout="HND", attn_mask=m.long(), sk1_backend=backend)
+    with pytest.raises(NotImplementedError):
+        sys.modules[sa.__module__].sageattn_qk_int8_pv_gfx12_native(q, k, v, attn_mask=m)
     with pytest.raises(ValueError):
         sa(q, k, v, tensor_layout="HND", attn_mask=m, is_causal=True)
     with pytest.raises(NotImplementedError):

@@ -17,7 +17,8 @@ no longer run PR #368's path.**
   masks. Against PyTorch's attention, which served them before, padding, bool and 0 / -inf masks run
   2.2–3.7× faster, and 1.08–1.9× faster than comfy-kitchen; a mask with a different bias per score runs
   1.9–3.0× faster than PyTorch and 0.94–1.36× comfy-kitchen's speed. A mask that hides nothing gives the
-  same bits as no mask. A masked call the kernels cannot take runs SDPA with its mask.
+  same bits as no mask, a row that may see no key is 0 as under SDPA, and an integer mask is refused. A masked
+  call the kernels cannot take runs SDPA with its mask.
 - **Kernels for head_dim 32, 40, 48, 72, 80, 88, 96, 160, 192 and 256** beside 64 and 128 (F193). A
   head dim between two of them is zero-padded to the next. Whole calls take 0.42–0.85 of comfy-kitchen
   0.2.43's time at these head dims (2048–9000 tokens, random inputs, NHD and HND, fp16 and bf16), and
@@ -31,12 +32,16 @@ no longer run PR #368's path.**
 - **One limit for short calls: 3·2³⁰ multiply-adds at every head dim** (was 2³¹, and 2³² at head_dim 64).
   Calls below it run SDPA. head_dim 64 calls between 3·2³⁰ and 2³² now use the kernel, head_dim 128 calls
   between 2³¹ and 3·2³⁰ SDPA; measured again after v0.7.2's speed-up (F192).
+- **Calls with few query rows run SDPA whatever their size** (F198): fewer than 1024 rows with PyTorch 2.14 or
+  newer, whose own attention is up to twice as fast on short calls as 2.13's; before that 512, and 192 with a mask
+  or causal. Those calls took up to 4× SDPA's time.
 - **head_dim 64 measured on real activations** (F191): H3's video VAE has 0.0020 median error against
   comfy-kitchen's 0.0030 and PR #368's 0.0086; its image VAE and SDPose are level with comfy-kitchen.
 - **A wheel for Python 3.13** with PyTorch 2.13 (#4).
 - Looked at and not changed: a better rule for which heads to rotate, which lowers the error on average
   and raises it on a known hard Krea2 capture (F195), and 4-bit Q·K for the directions of a head that carry
-  little of its scores, whose time saved does not pay for its error (F197).
+  little of its scores, whose time saved does not pay for its error (F197), and skipping tiles of keys that
+  carry little weight in MiniMax-H3, for want of a cheap way to find them (F199).
 
 ## v0.7.2 — 2.2.0+amd.gfx12.10
 
