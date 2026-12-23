@@ -593,7 +593,9 @@ def test_masked_calls_never_drop_the_mask():
     mw = torch.arange(600, device="cuda") < 400
     assert torch.equal(sa(*wide, tensor_layout="HND", attn_mask=mw), F.scaled_dot_product_attention(*wide, attn_mask=mw))
     one = torch.rand(1, 1, 300, 1, device="cuda") > -1      # one column for every key
-    assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=one, sk1_backend=False), F.scaled_dot_product_attention(q, k, v))
+    ref_one = F.scaled_dot_product_attention(q, k, v, attn_mask=one.expand(1, 1, 300, 300).contiguous())
+    assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=one, sk1_backend=False), ref_one)
+    assert _rel_rms(ref_one, F.scaled_dot_product_attention(q.double(), k.double(), v.double())) < 0.03
     with torch.enable_grad():
         assert sa(q.clone().requires_grad_(), k, v, tensor_layout="HND", attn_mask=m).requires_grad
         assert sa(q, k, v, tensor_layout="HND", attn_mask=torch.zeros(300, 300, device="cuda", dtype=q.dtype, requires_grad=True)).requires_grad
