@@ -298,7 +298,12 @@ out = sageattn(q, k, v, tensor_layout="HND", is_causal=False)   # q, k, v: (B, H
 
 ComfyUI: start it with `--use-sage-attention`.
 
-A call below 3·2³⁰ multiply-adds (B·H·Nq·Nk·D) without `return_lse` runs PyTorch's SDPA, and so does
+A model or LoRA file can name the attention its layers run (`<layer>.comfy_attention.config`, in ComfyUI since October
+2026). ComfyUI lets that win over `--use-sage-attention` without a message, so those layers run comfy-kitchen's attention,
+not this package.
+
+A call below 3·2³⁰ multiply-adds (B·H·Nq·Nk·D) or with few query rows (fewer than 1024; with PyTorch 2.13 512, or 192
+with a mask or causal), without `return_lse`, runs PyTorch's SDPA, and so does
 a call that needs gradients, an empty call, or a call on a gfx12 card the PR #368 extension was not
 built for. The hand-written kernels take a larger call when **all** of these hold; anything else goes
 to the gfx12 kernel from PR #368, with the same results contract:

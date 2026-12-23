@@ -1986,6 +1986,8 @@ The other shapes (head_dim 40 to 160, 12 and 48 heads, 2048 keys, 16 batches of 
 | SDPA, ms, 2.13 → 2.15 | 1.55 → 1.13 | 6.19 → 4.67 | 28.3 → 24.3 | 96.1 → 82.4 |
 | kernel faster than SDPA, 2.13 → 2.15 | 1.56 → 1.20× | 2.17 → 1.63× | 2.63 → 2.14× | 2.63 → 2.23× |
 
+The kernels built with ROCm 10.2's compiler instead of 10.1's have the same output bits and 0.993–1.013 of the time (A/A twins 0.997–1.003), so the shipped objects stay the 10.1 ones.
+
 **Status:** shipped in v0.8.0: besides F192's limit, calls below 1024 query rows run SDPA with PyTorch 2.14 or newer; with older versions those below 512, or 192 with a mask or causal.
 
 ### F199 — Skipping keys in MiniMax-H3 <sub>(v0.8)</sub>

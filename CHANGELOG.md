@@ -41,7 +41,8 @@ no longer run PR #368's path.**
 - Looked at and not changed: a better rule for which heads to rotate, which lowers the error on average
   and raises it on a known hard Krea2 capture (F195), and 4-bit Q·K for the directions of a head that carry
   little of its scores, whose time saved does not pay for its error (F197), and skipping tiles of keys that
-  carry little weight in MiniMax-H3, for want of a cheap way to find them (F199).
+  carry little weight in MiniMax-H3, for want of a cheap way to find them (F199). ROCm 10.2's
+  compiler makes the kernels neither faster nor slower (F198).
 
 ## v0.7.2 — 2.2.0+amd.gfx12.10
 
