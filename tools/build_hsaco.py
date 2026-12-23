@@ -33,6 +33,8 @@ The shipped objects, one per source in `kernels/hip/`:
     attn_i8pv_{grp,mix}_{f16,bf16}[_strided]
                                int8 Q.K + int8 P.V; grp serves the calls whose every head kv_prologue_i8pv flags
                                as group-safe, mix the others (one shared body, kernels/hip/attn_i8pv.h)
+    attn_i8pv_msk_{f16,bf16}   the same for a call with an attention mask, any layout
+    mask_i8pv                  sorts the mask's tiles for them
     kv_prologue_i8pv           the K/V quantisation for the attn_i8pv objects
     attn_i8pv_*_dN, kv_prologue_i8pv_dN
                                the same for head_dim N of HEAD_DIMS (the same sources with I8PV_HD / KVP_HD = N)
@@ -86,9 +88,10 @@ SHIPPED = ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_
            "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue",
            "attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
            "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
-           "kv_prologue_i8pv", "fp8_rowquant")
+           "kv_prologue_i8pv", "attn_i8pv_msk_f16", "attn_i8pv_msk_bf16", "fp8_rowquant")
 HEAD_DIMS = (32, 40, 48, 64, 72, 80, 88, 96, 160, 192, 256)      # besides 128: kernels/hip/*_dN.hip
 SHIPPED += tuple("%s_d%d" % (n, d) for d in HEAD_DIMS for n in SHIPPED if "i8pv" in n)
+SHIPPED += ("mask_i8pv",)
 EXTRA_FLAGS = {name: ("-mllvm", "-disable-post-ra") for name in (
     "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
     "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided")}

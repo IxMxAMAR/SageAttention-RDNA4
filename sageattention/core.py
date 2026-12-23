@@ -186,11 +186,13 @@ def get_cuda_version():
 GFX12_NATIVE_ARCHS = tuple(a for a in _BUILD_ARCH.replace(",", ";").split(";") if a)
 
 
-def _sdpa(q, k, v, tensor_layout, is_causal, sm_scale):
+def _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask=None):
     """torch SDPA in the caller's layout (`HND` or `NHD`)."""
     hd = 1 if tensor_layout == "HND" else 2
     qh, kh, vh = (t if hd == 1 else t.transpose(1, 2) for t in (q, k, v))
-    out = F.scaled_dot_product_attention(qh, kh, vh, is_causal=is_causal, scale=sm_scale,
+    if attn_mask is not None and attn_mask.dtype not in (torch.bool, q.dtype):
+        attn_mask = attn_mask.to(q.dtype)
+    out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_mask, is_causal=is_causal, scale=sm_scale,
                                          enable_gqa=q.size(hd) != k.size(hd))
     return out if hd == 1 else out.transpose(1, 2).contiguous()
 
@@ -1064,6 +1066,7 @@ def sageattn(
     sk1_int8: Optional[bool] = None,
     sk1_bf16: Optional[bool] = None,
     sk1_i8pv: Optional[bool] = None,
+    attn_mask: Optional[torch.Tensor] = None,
     **kwargs: Any,
 ):
     """
@@ -1171,22 +1174,23 @@ def sageattn(
         do not take: head_dim 64, ``sm_scale <= 0``, fewer than 129 tokens, or a failure).  ``False``
         skips them for this call; ``True`` is strict (a call they cannot serve raises).  An fp16 call
         with ``sk1_int8=False`` asked for fp8 Q.K and skips them too.
+
+    attn_mask : Optional[torch.Tensor]
+        A mask that broadcasts to ``[batch_size, num_heads, qo_len, kv_len]`` in either layout: bool (``True``: the key
+        takes part) or a float added to the scores.  Not with ``is_causal``.  On gfx12 the int8 P.V objects serve it,
+        and SDPA a call they do not take.  A row that may attend to no key gets the mean of its head's V.
     """
         
     arch = _device_arch(q.device.index)
+    if attn_mask is not None and is_causal:
+        raise ValueError("pass attn_mask or is_causal=True, not both")      # SDPA takes both without saying what it does
+    if attn_mask is not None and not arch.startswith("gfx12"):
+        return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
     if arch.startswith("gfx12"):
-        # The gfx12 native kernels implement no attention mask. `sageattn` does
-        # not advertise an `attn_mask` parameter, so ComfyUI's capability probe
-        # (`comfy/ldm/modules/attention.py`) reports "no mask support" and routes masked calls to
-        # attention_pytorch. This raise is the belt-and-braces for any other
-        # caller that passes one anyway: ignoring it would return silently wrong
-        # output, which `attention_sage` cannot detect.
-        if "attn_mask" in kwargs and kwargs["attn_mask"] is not None:
-            raise NotImplementedError(
-                "sageattention gfx12 native kernels do not implement attn_mask. "
-                "Refusing to ignore it, because that would return silently wrong "
-                "output. Pass mask=None, or use a backend that supports masking."
-            )
+        # A masked call runs the int8 P.V kernels or SDPA, nothing else: PR #368's kernels and the older SK1 objects
+        # take no mask, and dropping one would return silently wrong output.
+        if attn_mask is not None and (return_lse or tensor_layout not in ("HND", "NHD")):
+            raise NotImplementedError("sageattention's gfx12 kernels take no attn_mask with return_lse or this layout")
         # K is always smoothed, whatever the caller asks. Subtracting the per-head key mean is exact
         # (it moves every score of a row by one constant, which softmax ignores) and costs under 1 %,
         # while int8 K without it loses layers whose keys share one direction: Krea2's first block goes
@@ -1196,15 +1200,15 @@ def sageattn(
         # The quantised kernels have no backward pass, so their output carries no grad_fn. A call that wants
         # gradients goes to SDPA, as the short calls already do, instead of silently returning none.
         if sdpa_ok and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
-            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         # an empty batch, head or sequence has nothing to launch; SDPA returns the empty output
         if sdpa_ok and (q.numel() == 0 or k.numel() == 0):
-            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         if SDPA_SHORT and sdpa_ok and q.dtype in (torch.float16, torch.bfloat16):
             hd = 1 if tensor_layout == "HND" else 2
             nq, nk = q.size(3 - hd), k.size(3 - hd)
             if q.size(0) * q.size(hd) * nq * nk * q.size(3) < 3 * 2 ** 30 and not (is_causal and nq != nk):
-                return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
+                return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         fast_path_keys = {"value_dtype", "smooth_k", "qk_quant_gran", "pv_accum_dtype", "smooth_v"}
         # ------------------------------------------------------------------ prebuilt SK1
         # ON by default, and the packaged object is `attn_fp8qk_f16` (the p*amax_v fp8 overflow of
@@ -1246,7 +1250,7 @@ def sageattn(
                     sm_scale=sm_scale, return_lse=return_lse,
                     smooth_k=bool(kwargs.get("smooth_k", True)),
                     smooth_v=bool(kwargs.get("smooth_v", False)),
-                    attn_mask=kwargs.get("attn_mask", None),
+                    attn_mask=attn_mask,
                     strict=_sk1_strict,
                     int8=_sk1_i8,
                     bf16=sk1_bf16,
@@ -1258,6 +1262,8 @@ def sageattn(
                 # the prebuilt object or a dependency is absent -> shipped path, unless the backend was demanded
                 if _sk1_strict:
                     raise
+        if attn_mask is not None:
+            return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale, attn_mask)
         if arch not in GFX12_NATIVE_ARCHS:
             # the native extension carries no device code for this arch, so a launch could only fail
             if sdpa_ok:

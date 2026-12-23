@@ -9,6 +9,10 @@
 //                    partly idle tails: 6 % on a real Krea2 call).
 //   I8PV_STRIDED  1: Q and O addressed by (row, head, batch) element strides (strided HND views and NHD).
 //   I8PV_BF16     1: bf16 Q and O; 0: fp16.
+//   I8PV_MASK     1: the call has an attention mask, prepared by mask_i8pv.hip (needs I8PV_MIX and I8PV_STRIDED). Serves
+//                    every such call, whatever its call flag. A tile no row of the block may attend to is skipped; of the
+//                    others, a wave does nothing on one its rows do not see, takes one they see in full as without a mask,
+//                    and the rest, the last partial tile too, with per-token scales and the mask on each score.
 //   I8PV_NAME     symbol prefix: I8PV_NAME_fwd and I8PV_NAME_fwd_causal.
 //
 // Inputs (from kv_prologue_i8pv[_d64]), with HD the head dim: K8 (BH, N_pad, QW) int8 after the K mean, SK (BH, N_pad)
@@ -48,6 +52,9 @@ typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 //      exchanges in registers (v_permlanex16), group scales by scalar load from SK;
 //   0: the cancel test and the barrier at the top of each tile, lane exchanges through LDS, group scales from the
 //      tile's staged LDS copy of SK. The fp16 contiguous head_dim 128 objects.
+#ifndef I8PV_MASK
+#define I8PV_MASK 0
+#endif
 #ifndef I8PV_RUNS
 #define I8PV_RUNS (I8PV_STRIDED || I8PV_BF16 || I8PV_HD != 128)
 #endif
@@ -111,9 +118,11 @@ typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 #if I8PV_BF16
 typedef __bf16 qo_t;
 typedef bf16x8 qo8_t;
+typedef bf16x8 qo8_u __attribute__((aligned(2)));
 #else
 typedef _Float16 qo_t;
 typedef f16x8 qo8_t;
+typedef f16x8 qo8_u __attribute__((aligned(2)));
 #endif
 
 // max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
@@ -220,6 +229,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
                                           , int q_rstride, int q_hstride, int q_bstride,
                                           int o_rstride, int o_hstride, int o_bstride
 #endif
+#if I8PV_MASK
+                                          , const uint64_t* __restrict__ CLS, const unsigned* __restrict__ BITS,
+                                          const qo_t* __restrict__ BIAS, int Nqm, int chunk, int m_bstride, int m_hstride,
+                                          long long b_bstride, long long b_hstride, long long b_rstride
+#endif
                                           ) {
   // One LDS buffer: the K tile (BN rows of KSTRIDE bytes), then the V tile (HD rows of VSTRIDE), then the tile's BN
   // key scales. A fragment address is then one per-lane register (ldk, ldv below) plus a small constant.
@@ -228,20 +242,34 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   float* const sS = (float*)(sAll + BN * KSTRIDE + HD * VSTRIDE);
 
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, lr = lane & 15, lh = lane >> 4;
-  const int start_m = blockIdx.x;
-  const size_t bh = (size_t)blockIdx.z * H + blockIdx.y;
+#if I8PV_MASK
+  // The grid is (chunk row blocks, H, chunks * B): every head takes one chunk of the rows before any takes the next, so the
+  // part of a dense mask the heads share stays in the cache instead of being read from memory once per head.
+  const int chunks = ((Nq + BM - 1) / BM + chunk - 1) / chunk;
+  const int batch = blockIdx.z / chunks, start_m = blockIdx.x + (blockIdx.z % chunks) * chunk;
+  if (start_m * BM >= Nq) return;
+#else
+  const int batch = blockIdx.z, start_m = blockIdx.x;
+#endif
+  const size_t bh = (size_t)batch * H + blockIdx.y;
 #if I8PV_STRIDED
-  const size_t qbase = (size_t)blockIdx.z * (size_t)q_bstride + (size_t)blockIdx.y * (size_t)q_hstride;
-  const size_t obase = (size_t)blockIdx.z * (size_t)o_bstride + (size_t)blockIdx.y * (size_t)o_hstride;
+  const size_t qbase = (size_t)batch * (size_t)q_bstride + (size_t)blockIdx.y * (size_t)q_hstride;
+  const size_t obase = (size_t)batch * (size_t)o_bstride + (size_t)blockIdx.y * (size_t)o_hstride;
 #endif
   const int q0 = start_m * BM + w * 16;
   const int qrow = q0 + lr;
   const int n_tiles = N_pad / BN;
+#if I8PV_MASK
+  const long long mi = (long long)batch * m_bstride + (long long)blockIdx.y * m_hstride;      // which of the mask's matrices
+  const int mrow = Nqm == 1 ? 0 : min(qrow, Nqm - 1);
+#endif
   const int j_hi = CAUSAL ? min(n_tiles, 2 * start_m + 2) : n_tiles;
   const int full = CAUSAL ? 2 * start_m : n_tiles;
   // the call flag picks the object
 #if I8PV_MIX
+#if !I8PV_MASK
   if (SV[HD + 2 * n_tiles] != 0.f) return;
+#endif
   const float* const tile_grp = SV + bh * N_pad + HD;
 #else
   if (SV[HD + 2 * n_tiles] == 0.f) return;
@@ -455,9 +483,40 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
   float m_i = -INFINITY, l_i = __builtin_isfinite(c_q) ? 0.f : __builtin_nanf(""), bias_i = 0.f, R = -INFINITY;
   const float* const fb = SV + bh * N_pad + HD + n_tiles;
 
+#if I8PV_MASK
+  // 32 scores of a tile some of this wave's rows do not see in full: the mask's bias added, keys that take no part at -inf
+  auto mask_scores = [&](i32x8 (&x)[2], int key0, int st, int j, bool biased) {
+    // the row and the lane half made opaque here: the addresses and shifts formed from them are loop-invariant, and clang
+    // would otherwise hold them in VGPRs for the whole tile loop
+    int mr = mrow, l8 = 8 * lh;
+    asm volatile("" : "+v"(mr));
+    asm volatile("" : "+v"(l8));
+    if (biased) {
+      // the bias is in score units; x still lacks the factor c_q, which takes it to log2 units. A group of 8 keys past Nk
+      // reads the last one again, and one that straddles Nk up to 14 bytes past the row (i8pv.py keeps those readable).
+      const qo_t* const bp = BIAS + (long long)batch * b_bstride + (long long)blockIdx.y * b_hstride + (long long)mr * b_rstride;
+      const float to_x = LOG2E / c_q;
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        const qo8_t b = *(const qo8_u*)(bp + min(key0 + kk * 16 + l8, (Nk - 1) & ~7));
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          x[kk][e] = __builtin_bit_cast(int, fmaf((float)b[e], to_x, __builtin_bit_cast(float, (int)x[kk][e])));
+      }
+      if ((j + 1) * BN <= Nk) return;      // a key that takes no part has a bias of -1e4 or less: its weight is 0 already
+    }
+    const unsigned on = BITS[((mi * Nqm + mr) * n_tiles + j) * 2 + st] >> l8;
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (!((on >> (kk * 16 + e)) & 1u)) x[kk][e] = (int)0xff800000u;      // -inf
+  };
+#endif
+
   // Interior tiles (every key in range, no causal mask) run a copy of the body with no skip or mask code;
   // only those take the group path.
-  auto iter = [&](auto bnd, auto g, int j) {
+  auto iter = [&](auto bnd, auto g, int j, unsigned cls = 0u) {
     constexpr bool BND = decltype(bnd)::v;
     constexpr bool grp = decltype(g)::v && !BND;
     // Mixed object, interior tile: the group path if the prologue gave this tile group scales, whatever its head
@@ -465,15 +524,17 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     // seeded bits or as the scaled fp32 bits, so phase 2 is one code path and nothing else stays live.
     constexpr bool dyn = I8PV_MIX && !BND;
 #if I8PV_MIX
-    const bool tg = dyn && tile_grp[j] != 0.f;
+    const bool tg = dyn && cls == 0u && tile_grp[j] != 0.f;
 #else
     constexpr bool tg = false;
 #endif
 #if !I8PV_RUNS
     if (j) I8PV_SYNC();
 #endif
+#if !I8PV_MASK      // (there the loop stages the tile, for the waves that skip it too)
     stage(j);
     I8PV_SYNC();
+#endif
     const float* const skb = &sS[8 * lh];
 
     // ---- phase 1: Q.K, scale, mask, one row max over 64 keys ----
@@ -526,9 +587,18 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
           for (int e = 0; e < 8; ++e) {
             const float x = (__builtin_bit_cast(float, (int)sci[st][kk][e]) - MAGIC_F) * skv[e];
             sci[st][kk][e] = __builtin_bit_cast(int, x);
+#if !I8PV_MASK
             lmax = fmaxf(lmax, x);
+#endif
           }
         }
+#if I8PV_MASK
+        if (cls) mask_scores(sci[st], j * BN + st * 32, st, j, cls == 3u);
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) lmax = fmaxf(lmax, __builtin_bit_cast(float, (int)sci[st][kk][e]));
+#endif
         continue;
       }
       if (grp || tg) {
@@ -649,6 +719,9 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       for (int e = 0; e < 8; ++e) acc[nt][e] = fmaf(__builtin_bit_cast(float, (int)t[e]), tv, acc[nt][e]);
       if (nt & 1) __builtin_amdgcn_sched_barrier(0);
     }
+#if I8PV_MASK
+    return;
+#endif
 #if I8PV_RUNS
     // The barrier that fences this tile's LDS reads from the next tile's staging, taken at the end of every tile
     // (one more per block, after the last tile) instead of at the top of every tile but the first.
@@ -666,8 +739,37 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     }
   };
   const int j_int = min(j_hi, CAUSAL ? full : Nk / BN);
+#if I8PV_MASK
+  (void)j_int;
+#endif
   int j = 0;
-#if I8PV_RUNS
+#if I8PV_MASK
+  const unsigned wsh = 8u * __builtin_amdgcn_readfirstlane(w);
+  const uint64_t* const cls = CLS + (mi * ((Nqm + BM - 1) / BM) + (Nqm == 1 ? 0 : start_m)) * n_tiles;
+  uint64_t cnext = cls[0];      // read one tile ahead, so the scalar load is not waited for
+  for (; j < n_tiles; ++j) {
+    const uint64_t c8 = cnext;
+    cnext = cls[min(j + 1, n_tiles - 1)];
+    if (c8 != 0x0101010101010101ull) {
+      stage(j);
+      I8PV_SYNC();
+      const unsigned c = (unsigned)(c8 >> wsh) & 0xffu;
+      if (c != 1u) iter(btag<false>{}, btag<false>{}, j, c);
+      I8PV_SYNC();
+    } else {
+      st_kb += BN * QW;
+      st_vb += BN;
+      st_sb += BN * sizeof(float);
+    }
+    if ((j & 7) == 7) {
+#pragma unroll
+      for (int nt = 0; nt < DT; ++nt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[nt][e] -= bias_i;
+      bias_i = 0.f;
+    }
+  }
+#elif I8PV_RUNS
   // Interior tiles in runs that end where (j & 7) == 7 or at j_int, so the tile loop carries one counter and one
   // compare; the seed cancel runs after a run that ended on a multiple of 8, which is after the same tiles.
   while (j < j_int) {
@@ -687,7 +789,9 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #else
   for (; j < j_int; ++j) iter(btag<false>{}, btag<true>{}, j);
 #endif
+#if !I8PV_MASK
   for (; j < j_hi; ++j) iter(btag<true>{}, btag<false>{}, j);
+#endif
 
   // ---- epilogue ----
 #pragma unroll
@@ -735,18 +839,28 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #define I8PV_SARGS
 #define I8PV_SPASS
 #endif
+#if I8PV_MASK
+#define I8PV_MARGS , const uint64_t *__restrict__ CLS, const unsigned *__restrict__ BITS, const qo_t *__restrict__ BIAS, \
+      int Nqm, int chunk, int m_bstride, int m_hstride, long long b_bstride, long long b_hstride, long long b_rstride
+#define I8PV_MPASS , CLS, BITS, BIAS, Nqm, chunk, m_bstride, m_hstride, b_bstride, b_hstride, b_rstride
+#else
+#define I8PV_MARGS
+#define I8PV_MPASS
+#endif
 
 #define I8PV_ARGS                                                                                   \
   const qo_t *__restrict__ Q, const uint8_t *__restrict__ K8, const float *__restrict__ SK,         \
       const uint8_t *__restrict__ V8T, const float *__restrict__ SV, const float *__restrict__ VMEAN, \
-      qo_t *__restrict__ O, int H, int Nq, int Nk, int N_pad, float sm_scale I8PV_SARGS
+      qo_t *__restrict__ O, int H, int Nq, int Nk, int N_pad, float sm_scale I8PV_SARGS I8PV_MARGS
 
 extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(I8PV_WAVES, I8PV_WAVES)))
 I8PV_CAT(I8PV_NAME, _fwd)(I8PV_ARGS) {
-  i8pv_body<false>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS);
+  i8pv_body<false>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS I8PV_MPASS);
 }
 
+#if !I8PV_MASK
 extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(I8PV_WAVES, I8PV_WAVES)))
 I8PV_CAT(I8PV_NAME, _fwd_causal)(I8PV_ARGS) {
-  i8pv_body<true>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS);
+  i8pv_body<true>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS I8PV_MPASS);
 }
+#endif

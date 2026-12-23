@@ -492,6 +492,91 @@ def test_i8pv_narrow_heads_take_any_number_of_keys(head_dim):
         assert float((out.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 0.018, nk
 
 
+def _attention_masks(b, h, nq, nk, dtype, g):
+    """(name, mask) for every kind of mask the int8 P.V path takes."""
+    inf, some = float("-inf"), torch.rand(b, h, nq, nk, device="cuda", generator=g) > 0.6
+    some[..., -1] = True         # no row without a key
+    keys = (torch.arange(nk, device="cuda") < nk - 37)[None, None, None]
+    low = torch.finfo(dtype).min
+    yield "keys", keys
+    yield "keys, stride 0", keys.expand(b, 1, nq, nk)
+    yield "keys, lowest float", torch.zeros(1, 1, 1, nk, device="cuda", dtype=dtype).masked_fill(~keys, low)
+    yield "dense", some[:1, :1]
+    yield "per head", some
+    yield "per head, -inf", torch.zeros(b, h, nq, nk, device="cuda", dtype=dtype).masked_fill(~some, inf)
+    yield "2-D tril", torch.ones(nq, nk, dtype=torch.bool, device="cuda").tril(3)
+    bias = torch.randn(b, 1, nq, nk, device="cuda", generator=g)
+    yield "bias", bias.to(dtype)
+    yield "bias and -inf", bias.to(dtype).masked_fill(~some[:, :1], inf)
+    yield "bias over the keys, fp32", bias[:1, :, :1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [40, 56, 64, 96, 128, 160, 256])
+@pytest.mark.parametrize("nq, nk", [(700, 700), (150, 1217), (1290, 321)])
+def test_i8pv_attention_masks(nq, nk, head_dim, dtype):
+    g = torch.Generator(device="cuda").manual_seed(head_dim + nq)
+    q = torch.randn(2, 3, nq, head_dim, device="cuda", dtype=dtype, generator=g)
+    k, v = (torch.randn(2, 3, nk, head_dim, device="cuda", dtype=dtype, generator=g) for _ in range(2))
+    k[:, 0, ::97] *= 8           # tiles with per-token scales in one head
+    sa = _sageattn()
+    nhd = [t.transpose(1, 2).contiguous() for t in (q, k, v)]
+    for name, m in _attention_masks(2, 3, nq, nk, dtype, g):
+        ref = F.scaled_dot_product_attention(q.double(), k.double(), v.double(), attn_mask=m if m.dtype == torch.bool else m.double())
+        out = sa(q, k, v, tensor_layout="HND", attn_mask=m, sk1_i8pv=True)
+        assert out.shape == ref.shape and out.dtype == dtype
+        assert float((out.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 0.04, name
+        assert torch.equal(sa(*nhd, tensor_layout="NHD", attn_mask=m, sk1_i8pv=True).transpose(1, 2), out), name
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_i8pv_a_mask_that_hides_nothing_changes_nothing(head_dim, dtype):
+    q, k, v = _rand_qkv(2, 4, 1000, seed=3, dtype=dtype, head_dim=head_dim)
+    k[:, 1, ::50] *= 9
+    sa = _sageattn()
+    out = sa(q, k, v, tensor_layout="HND", sk1_i8pv=True)
+    for m in (torch.ones(1, 1, 1000, 1000, dtype=torch.bool, device="cuda"), torch.zeros(1000, device="cuda", dtype=dtype)):
+        assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=m, sk1_i8pv=True), out)
+
+
+def test_i8pv_masked_keys_do_not_reach_the_output():
+    # what a hidden key holds must not matter, and a row that sees no key gets the mean of its head's V, not a NaN
+    q, k, v = _rand_qkv(1, 4, 900, seed=4)
+    m = torch.ones(1, 1, 900, 900, dtype=torch.bool, device="cuda")
+    m[..., 300:500] = False
+    m[..., 17, :] = False
+    sa = _sageattn()
+    out = sa(q, k, v, tensor_layout="HND", attn_mask=m, sk1_i8pv=True)
+    keep = torch.cat([torch.arange(300), torch.arange(500, 900)]).cuda()
+    ref = F.scaled_dot_product_attention(q.double(), k[:, :, keep].double(), v[:, :, keep].double())
+    rows = torch.arange(900, device="cuda") != 17
+    assert _rel_rms(out[:, :, rows], ref[:, :, rows]) < 0.03
+    assert torch.allclose(out[:, :, 17].float(), v.float().mean(2), atol=2e-3)
+
+
+def test_masked_calls_never_drop_the_mask():
+    # short, over-wide, causal, differentiable and switched-off calls run SDPA with the mask, or raise
+    sa = _sageattn()
+    q, k, v = _rand_qkv(1, 4, 300, seed=5)
+    m = torch.rand(1, 1, 300, 300, device="cuda") > 0.5
+    m[..., 0] = True
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=m)
+    assert torch.equal(sa(q, k, v, tensor_layout="HND", attn_mask=m, sk1_backend=False), ref)
+    assert _rel_rms(sa(q, k, v, tensor_layout="HND", attn_mask=m), ref.double()) < 0.03
+    wide = [torch.randn(1, 2, 600, 320, device="cuda", dtype=torch.float16) for _ in range(3)]
+    mw = torch.arange(600, device="cuda") < 400
+    assert torch.equal(sa(*wide, tensor_layout="HND", attn_mask=mw), F.scaled_dot_product_attention(*wide, attn_mask=mw))
+    with torch.enable_grad():
+        assert sa(q.clone().requires_grad_(), k, v, tensor_layout="HND", attn_mask=m).requires_grad
+    with pytest.raises(ValueError):
+        sa(q, k, v, tensor_layout="HND", attn_mask=m, is_causal=True)
+    with pytest.raises(NotImplementedError):
+        sa(q, k, v, tensor_layout="HND", attn_mask=m, return_lse=True)
+    with pytest.raises(Exception):
+        sa(q, k, v, tensor_layout="HND", attn_mask=m[..., :299])
+
+
 def test_i8pv_strict_raises_on_a_refusal():
     q, k, v = _rand_qkv(1, 4, 100, seed=7)
     with pytest.raises(RuntimeError):

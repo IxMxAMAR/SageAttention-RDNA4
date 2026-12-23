@@ -1920,3 +1920,46 @@ A/A twins in the timing runs: 126 of 144 within 3 %, all within 0.98–1.11. The
 **Result.** Not always. The H3 VAE's first layer is left unrotated and has 0.0040 relative error where rotating gives 0.0025; always rotating takes a Krea2 first-block capture from 0.0138 to 0.0319. The heads that rotation hurts have nearly all of Q's energy in one channel, which the K-only rule cannot see. The rule also misfires on some of F193's random inputs with spread-out channels: at 48, 64, 96 and 256 one to three seeds in twelve leave a head unrotated and end at 1.5–2.2× comfy-kitchen's error, though the medians are level. Over 31 captures at head_dim 64 and 128, geometric mean error relative to the present rule: always rotate 1.002, never 1.215, the better choice per head 0.949, comfy-kitchen 1.283. A rule that also samples a few rows of Q and compares the predicted noise reaches 0.974, but one Krea2 capture goes from 0.0138 to 0.0217 (comfy-kitchen: 0.0513).
 
 **Status:** not changed. The better rule helps on average, hurts a known hard case, and would change the output of every model.
+
+### F196 — Attention masks <sub>(v0.8)</sub>
+
+**Question.** The kernels refused every masked call, so ComfyUI ran those on PyTorch's attention, 2.2–2.8× slower than comfy-kitchen, which takes masks. What does a mask cost in this kernel?
+
+**Result.** Close to nothing where it says 0 or -inf. One launch reads the mask and sorts it into tiles of 16 query rows by 64 keys: seen in full, not seen at all, or mixed. The attention kernel reads one 8-byte word per tile and 128-row block. A tile no row of the block sees is skipped, K and V loads included; a wave that does not see a tile does nothing on it; one that sees it in full runs the unmasked path; only mixed tiles set the hidden keys' scores to -inf before the row maximum. With real masks nearly every tile is one of the first two kinds. The mask may be bool or additive, may repeat over the batch, the heads or the rows (read once then), and an all-true one gives the bits of the unmasked call.
+
+fp16 NHD calls, median paired ratio of ten rounds, A/A twins within 5.5 %, lowest to highest of seven shapes (head_dim 64 to 256, 4352 and 8771 tokens, and cross-attention from 8000 and 12 000 queries to 1024 and 512 keys; the bias on the five self-attention ones):
+
+| mask | faster than SDPA | faster than comfy-kitchen | time against the unmasked call |
+|---|---|---|---|
+| padded keys, (1, 1, 1, Nk) | 2.33–3.75× | 1.08–1.54× | 0.92–1.03 |
+| bool, (1, 1, Nq, Nk) | 2.42–3.71× | 1.17–1.89× | 0.79–1.08 |
+| 0 / -inf, (1, 1, Nq, Nk) | 2.21–3.62× | 1.16–1.90× | 0.79–1.13 |
+| a random bias per score | 1.87–2.96× | 0.94–1.36× | 1.25–1.33 |
+
+Relative error against fp64 attention on eleven kinds of mask, three shapes, fourteen head dims, fp16 and bf16: at most 1.16× comfy-kitchen's. Through ComfyUI's own attention functions, bf16: 2.31× faster than its PyTorch path on text cross-attention (12 000 × 1024), 2.43× on a padded joint call of two batches, 3.55× on a dense mask at head_dim 256.
+
+- **One tile body, not two.** Sending mixed tiles to the tail body inside the same loop spilled 33–309 registers; as the per-token path with the mask applied to its scores, nothing spills up to head_dim 192.
+- **Rows in chunks.** A bias per score is 154 MB at 8771 tokens, and with the heads one after another it came from memory once per head: 24.2 ms, against 11.7 without a mask. Every head now takes 16 row blocks before any head takes the next 16, so the heads share it in the cache: 17.1 ms, and 15.4 without a test that was redundant there. comfy-kitchen takes 14.3.
+- Touching the next tile's bias one tile early did not help.
+
+**Status:** shipped in v0.8.0.
+
+### F197 — How much faster exact int8 attention could still get <sub>(v0.8)</sub>
+
+**Question.** Where does the time of the head_dim 128 kernel go, and can 4-bit Q·K at twice the matrix rate buy a large speed-up?
+
+**Result.** Copies of one kind of instruction were added to the tile loop and timed at 8771 tokens, 48 heads. One more costs, in cycles per tile and wave: a matrix instruction 9.8, a paired LDS load 5.8, an exponential 3.4, another vector instruction 1.2–1.3, a scalar one about 0, a barrier 12. Times their counts (64, 34, 34, about 150) that accounts for the whole call: the kernel does not wait, it issues. With no LDS loads and no barriers at all it would take about 0.82 of its time.
+
+Less matrix work needs cheaper products. On 12 real Krea2 and Klein captures the scores have low rank: in the basis that balances Q and K, the median head has 1–11 % of its score amplitude outside the best 64 of 128 directions (block 0 of a 1056-token call: none). An emulation of the whole int8 pipeline, which reproduces the kernel's error to 1 % on each capture, gives the error relative to the present kernel, geometric mean (worst):
+
+| Q·K | error | matrix work of Q·K |
+|---|---|---|
+| all 128 directions int8, balanced basis | 0.86 (0.96) | 1 |
+| 64 int8 + 64 int4 | 1.08 (1.27) | 0.75 |
+| 48 int8 + 80 int4 | 1.32 (1.62) | 0.69 |
+| 32 int8 + 96 int4 | 1.59 (2.23) | 0.63 |
+| 96 int8, the rest dropped | 1.97 (3.64) | 0.75 |
+
+The basis itself has to be computed per head and applied to Q and K. At equal error that leaves an estimated 5 % of a call. Of the error that is left, Q, K, P and V rounding each cause about the same share (0.37, 0.48, 0.40 and 0.55 of the total alone), so no single change halves it; feeding each key's rounding error of V into the next key gave 0.52 instead of 0.55.
+
+**Status:** not built. Large gains on dense calls need an approximation that skips keys, not a better exact kernel.

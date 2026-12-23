@@ -219,7 +219,7 @@ ENVELOPE = dict(
     batch_heads="any",
     seq_len="N >= 1; non-causal calls with the int8 P.V objects may have more or fewer keys than queries",
     return_lse=False,
-    attn_mask=False,
+    attn_mask="bool or additive, broadcastable to (B, H, Nq, Nk), non-causal; the int8 P.V objects only",
     smooth_v=False,
 )
 
@@ -388,9 +388,9 @@ def gfx1200_status() -> dict:
         return out
     names = ("attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
              "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
-             "kv_prologue_i8pv")
+             "kv_prologue_i8pv", "attn_i8pv_msk_f16", "attn_i8pv_msk_bf16")
     names += tuple("%s_d%d" % (n, d) for d in ENVELOPE["head_dim"] if d != 128 for n in names)
-    names += ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_fp8qk_bf16_strided",
+    names += ("mask_i8pv", "attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_fp8qk_bf16_strided",
               "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
     return dict(switch=bool(SK1_GFX1200), default_on=bool(SK1_GFX1200_DEFAULT_ON),
                 archs=list(SK1_GFX1200_ARCHS), supported_archs=list(SUPPORTED_ARCHS),
@@ -571,11 +571,14 @@ def _log_i8pv(msg: str) -> None:
         pass
 
 
-def _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm, smooth_k, arch, strict):
+def _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm, smooth_k, arch, strict, mask=None):
     """`(out, None)` from the int8 P.V objects, or `(None, reason)` for the caller to fall through. Raises
     only when `strict`."""
     from . import i8pv
     why = i8pv.refusal(qq, kk, sm)
+    if mask is not None and why is None:
+        mask = i8pv.mask_view(mask, qq, kk)
+        why = "attn_mask" if mask is None or is_causal else None
     if why is not None:
         if strict:
             raise RuntimeError("the int8 P.V objects cannot serve this call (%s)" % why)
@@ -598,6 +601,11 @@ def _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm, smooth_k
             _I8PV[key] = v
         import torch
         B, H, N, D = qq.shape
+        if mask is not None:
+            nhd = tensor_layout == "NHD"
+            out = torch.empty((B, N, H, D) if nhd else (B, H, N, D), device=qq.device, dtype=qq.dtype)
+            v.run_masked(qq, kk, vv, out.transpose(1, 2) if nhd else out, mask, sm, smooth_k)
+            return out, None
         if contiguous_hnd:
             out = torch.empty(B * H, N, D, device=qq.device, dtype=qq.dtype)
             v.run(qq, kk, vv, out, bool(is_causal), sm, smooth_k, True)
@@ -742,8 +750,6 @@ def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth
         return "layout"
     if return_lse:
         return "return_lse"
-    if attn_mask is not None:
-        return "attn_mask"
     if smooth_v:
         return "smooth_v"
     if not (q.is_cuda and k.is_cuda and v.is_cuda):
@@ -878,10 +884,14 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                            "off for this fp16 call")
     if want_v and (is_bf16 or int8_on):
         sm_v = float(sm_scale if sm_scale is not None else qq.size(3) ** -0.5)
-        out, _ = _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm_v, bool(smooth_k), _arch,
-                           v_strict)
+        out, why = _try_i8pv(qq, kk, vv, tensor_layout, contiguous_hnd, is_causal, sm_v, bool(smooth_k), _arch,
+                             v_strict, attn_mask)
         if out is not None:
             return out, None
+        if attn_mask is not None:
+            return None, why
+    if attn_mask is not None:
+        return None, "attn_mask"        # the objects below take no mask
     if is_bf16 and not_128:
         # another head dim on a D=128 object would read the wrong KSTRIDE
         if b_strict or strict:

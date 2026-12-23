@@ -9,6 +9,9 @@ seeded Q.K on interior tiles); the `mix` object serves any other call, each inte
 names. The one the call flag does not pick returns at once, so the call runs as one launch: two launches that
 split a call's heads leave two partly idle tails.
 
+A call with an attention mask takes one launch of `mask_i8pv`, which sorts the mask's 16-row by 64-key tiles into seen in
+full, not seen, and mixed, and one of an `attn_i8pv_msk_{f16,bf16}` object, which takes every tile on its own path.
+
 Contract: fp16 or bf16, a head dim of `WIDTHS` (128, and D for the `_dD` objects; `try_sk1_t1` pads the others up),
 sm_scale > 0, q a logical (B, H, Nq, D) view and k/v (B, H, Nk, D) views that `strided_view_reason` accepts,
 N_pad >= W + 2 + 2 * N_pad / 64 for N_pad = Nk rounded up to 64 and W the width V has in the kernels (Nk >= 129 at
@@ -32,6 +35,7 @@ WIDTHS = {32: (32, 32), 40: (48, 64), 48: (48, 64), 64: (64, 64), 72: (80, 128),
 BN = 64
 TAU = 0.25
 K_ROWS = 1024       # rows the K mean is taken from (all of them up to this length)
+MASK_CHUNK = 16     # 128-row blocks per chunk of a call with a dense mask
 TAGS = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 
@@ -46,6 +50,27 @@ def object_path(name, arch):
 def width(head_dim):
     """The narrowest built head dim that holds `head_dim`, or `None` above the widest."""
     return min((w for w in WIDTHS if w >= head_dim), default=None)
+
+
+def mask_view(mask, q, k):
+    """`mask` as the (B, H, Nq, Nk) view `mask_i8pv` reads: bool, or additive in q's dtype, contiguous along the keys, a
+    broadcast axis with stride 0. `None` if it does not broadcast to the call. A bias is read 8 keys at a time, up to 14
+    bytes past the end of the last row: where that could leave its last memory page the mask is copied into a longer one."""
+    B, H, Nq, Nk = int(q.size(0)), int(q.size(1)), int(q.size(2)), int(k.size(2))
+    if mask.device != q.device or mask.dim() > 4 or not (mask.dtype == torch.bool or mask.is_floating_point()):
+        return None
+    m = mask.reshape((1,) * (4 - mask.dim()) + tuple(mask.shape))
+    if any(a not in (1, b) for a, b in zip(m.shape, (B, H, Nq, Nk))):
+        return None
+    if m.dtype not in (torch.bool, q.dtype):
+        m = m.to(q.dtype)
+    if m.size(3) != Nk or m.stride(3) != 1:
+        m = m.expand(-1, -1, -1, Nk).contiguous()
+    if m.dtype != torch.bool and Nk % 8:
+        last = sum((n - 1) * s for n, s in zip(m.shape, m.stride()))
+        if (m.data_ptr() + 2 * last + 1) % 4096 > 4096 - 16:
+            m = torch.nn.functional.pad(m, (0, 8 - Nk % 8))[..., :Nk]
+    return m.expand(B, H, Nq, Nk)
 
 
 def refusal(q, k, sm_scale):
@@ -143,6 +168,51 @@ class I8pv:
                     self.rt.launch(f_quant[k.dtype], (n_pad // BN, BH, 1), (256, 1, 1), 0, st, a3)]
         self._keep_pro = (a1, a3, launches)
         return k8, sk, v8t, sv, vmean, n_pad
+
+    def masked_functions(self, dtype, hd):
+        """(the mask pass by mask dtype, the masked attention kernel) for one dtype and head dim."""
+        key = ("mask", dtype, hd)
+        fns = self._fns.get(key)
+        if fns is None:
+            try:
+                mod = self._fns.get("mask_i8pv")
+                if mod is None:
+                    mod = self._fns["mask_i8pv"] = self.rt.load_module(object_path("mask_i8pv", self.arch))
+                name = "attn_i8pv_msk_%s%s" % (TAGS[dtype], suffix(hd))
+                att = self.rt.get_function(self.rt.load_module(object_path(name, self.arch)), name + "_fwd")
+                fns = ({torch.bool: self.rt.get_function(mod, "mask_i8pv_bool"),
+                        dtype: self.rt.get_function(mod, "mask_i8pv_" + TAGS[dtype])}, att)
+            except Exception as e:                                  # noqa: BLE001
+                fns = "the masked int8 P.V objects for %s did not load: %s" % (key[1:], e)
+            self._fns[key] = fns
+        if isinstance(fns, str):
+            raise RuntimeError(fns)
+        return fns
+
+    def run_masked(self, qq, kk, vv, out, mask, sm_scale, smooth_k):
+        """`run` with an attention mask (a `mask_view`), not causal; `out` the logical (B, H, Nq, D) view to write."""
+        B, H, Nq, D = (int(x) for x in qq.shape)
+        Nk = int(kk.size(2))
+        f_mask, f_attn = self.masked_functions(qq.dtype, D)
+        st = torch_stream()
+        k8, sk, v8t, sv, vmean, n_pad = self.prologue(kk, vv, smooth_k, st)
+        sb, sh, sq = (int(mask.stride(i)) if mask.size(i) > 1 else 0 for i in range(3))
+        mb, mh, nqm = B if sb else 1, H if sh else 1, Nq if sq else 1
+        nt, blocks, q_blocks = n_pad // BN, (nqm + 127) // 128, (Nq + 127) // 128
+        chunk = min(q_blocks, MASK_CHUNK) if nqm > 1 else q_blocks      # row blocks every head takes before the next ones
+        cls = torch.empty(mb * mh * blocks * nt, dtype=torch.int64, device=qq.device)
+        bits = torch.empty(mb * mh * nqm * nt, dtype=torch.int64, device=qq.device)
+        P, I, I64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+        am = [P(mask.data_ptr()), P(cls.data_ptr()), P(bits.data_ptr()), I(nqm), I(Nk), I(nt), I(mh), I64(sb), I64(sh),
+              I64(sq)]
+        args = [P(qq.data_ptr()), P(k8.data_ptr()), P(sk.data_ptr()), P(v8t.data_ptr()), P(sv.data_ptr()),
+                P(vmean.data_ptr()), P(out.data_ptr()), I(H), I(Nq), I(Nk), I(n_pad), ctypes.c_float(float(sm_scale))]
+        args += [I(x) for x in _strided_triple(qq, "q")[:3] + _strided_triple(out, "out")[:3]]
+        args += [P(cls.data_ptr()), P(bits.data_ptr()), P(mask.data_ptr()), I(nqm), I(chunk), I(mh if sb else 0), I(1 if sh else 0),
+                 I64(sb), I64(sh), I64(sq)]
+        launches = [self.rt.launch(f_mask[mask.dtype], (blocks, (nt + 31) // 32, mb * mh), (256, 1, 1), 0, st, am),
+                    self.rt.launch(f_attn, (chunk, H, B * ((q_blocks + chunk - 1) // chunk)), (256, 1, 1), 0, st, args)]
+        self._keep = (am, args, launches, self._keep_pro)
 
     def run(self, qq, kk, vv, out, causal, sm_scale, smooth_k, contiguous_hnd):
         """qq: logical (B, H, Nq, D), kk/vv (B, H, Nk, D) views the caller's envelope accepted

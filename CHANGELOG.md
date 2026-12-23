@@ -7,9 +7,17 @@ summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them
 
 ## v0.8.0 — 2.2.0+amd.gfx12.11
 
-**The int8 P·V kernels at every head dim up to 256, each faster than comfy-kitchen's on calls without a mask. Models with a head
-dim other than 64 or 128 no longer run PR #368's path.**
+**Attention masks, and the int8 P·V kernels at every head dim up to 256, each faster than comfy-kitchen's.
+Models that pass a mask no longer run PyTorch's attention, and models with a head dim other than 64 or 128
+no longer run PR #368's path.**
 
+- **Attention masks** (F196): `sageattn(..., attn_mask=)` takes a bool mask or one added to the scores,
+  anything that broadcasts to (B, H, Nq, Nk). ComfyUI finds the new argument by itself and sends masked
+  calls to the kernels: LTX's text cross-attention, Qwen-Image and Ideogram 4 with padded prompts, regional
+  masks. Against PyTorch's attention, which served them before, padding, bool and 0 / -inf masks run
+  2.2–3.7× faster, and 1.08–1.9× faster than comfy-kitchen; a mask with a different bias per score runs
+  1.9–3.0× faster than PyTorch and 0.94–1.36× comfy-kitchen's speed. A mask that hides nothing gives the
+  same bits as no mask. A masked call the kernels cannot take runs SDPA with its mask.
 - **Kernels for head_dim 32, 40, 48, 72, 80, 88, 96, 160, 192 and 256** beside 64 and 128 (F193). A
   head dim between two of them is zero-padded to the next. Whole calls take 0.42–0.85 of comfy-kitchen
   0.2.43's time at these head dims (2048–9000 tokens, random inputs, NHD and HND, fp16 and bf16), and
@@ -27,7 +35,8 @@ dim other than 64 or 128 no longer run PR #368's path.**
   comfy-kitchen's 0.0030 and PR #368's 0.0086; its image VAE and SDPose are level with comfy-kitchen.
 - **A wheel for Python 3.13** with PyTorch 2.13 (#4).
 - Looked at and not changed: a better rule for which heads to rotate, which lowers the error on average
-  and raises it on a known hard Krea2 capture (F195).
+  and raises it on a known hard Krea2 capture (F195), and 4-bit Q·K for the directions of a head that carry
+  little of its scores, whose time saved does not pay for its error (F197).
 
 ## v0.7.2 — 2.2.0+amd.gfx12.10
 
