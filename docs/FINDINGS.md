@@ -2005,9 +2005,9 @@ The kernels built with ROCm 10.2's compiler instead of 10.1's have the same outp
 - Reordering the tokens into small space-time blocks, which costs nothing at run time if done once, helps by a fifth.
 - Replacing a skipped tile with averaged keys and values adds 1.5 points for one average per 16 keys and 3 for one per 4: not worth their cost.
 - Exact scores of 4, 8 or 16 of the 128 rows are no way out: on two of four captures no tile could be skipped by them, on the others fewer than with the exact weights. A single row can put real weight on a tile the other rows ignore, and a sample misses it.
-- The tile weights of the previous step find 23 % on the next one, and 10 % three steps later.
+- The tile weights of the previous step find 23 % on the next one, and 20 % three steps later (0 to 49 % by block).
 - Step 0 is the densest: 11–25 % even with the exact weights.
 
-A sampler of 8 steps would have to refresh the weights every other step, which leaves about 1.1× on attention for an error about 1.4× as large.
+An 8-step render would have to run some steps in full to refresh the weights, which leaves an estimated 1.1–1.15× on attention for an error about 1.4× as large.
 
 **Status:** not built.
