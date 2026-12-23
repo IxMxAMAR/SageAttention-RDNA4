@@ -14,7 +14,8 @@ If you'd rather not, that's completely fine: nothing changes for you.
 
 ## 1. Install
 
-You need ComfyUI already working on Windows with PyTorch `2.13.0+rocm10.0.0` (see the main README).
+You need ComfyUI already working on Windows with PyTorch `2.13.0+rocm10.0.0`, `2.14.0+rocm10.1.0` or
+`2.15.0+rocm10.2.0` (see the main README). The command below is for 2.13; the README lists the wheel for the others.
 
 Download the latest wheel from [Releases](../../../releases) and install it into ComfyUI's own
 Python. Close ComfyUI first. `--no-deps` matters, it keeps pip away from your PyTorch:

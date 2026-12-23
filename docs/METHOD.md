@@ -69,7 +69,7 @@ PyTorch.
 ## 3. Hand-written kernels: gates before any GPU run
 
 1. **Register and LDS budget, offline.** At most 240 VGPRs (6 waves per SIMD32 on this chip), no
-   spills, and LDS small enough for 3 workgroups per WGP. These are read from the compiled code
+   spills (the head_dim 256 objects, at 240, keep a few), and LDS small enough for 3 workgroups per WGP. These are read from the compiled code
    object, not assumed.
 2. **Barrier liveness.** A checker walks the assembly and rejects any `s_barrier` that only some
    waves of a workgroup can reach. That is the class of bug that hangs the GPU.

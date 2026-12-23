@@ -3,9 +3,9 @@ SageAttention for AMD gfx12 (RDNA4): native port.
 
 Drop-in replacement for the upstream `sageattention` distribution. The only
 name ComfyUI imports is `sageattn`, and the only capability it probes is
-whether `sageattn` advertises an `attn_mask` parameter. `sageattn` here
-deliberately does not, so ComfyUI routes masked calls to `attention_pytorch`
-instead of forwarding a mask this kernel would silently ignore.
+whether `sageattn` advertises an `attn_mask` parameter. It does, so
+ComfyUI sends masked calls here; one the int8 kernels do not take runs
+PyTorch's SDPA with its mask.
 
 Public surface is unchanged from upstream/PR #368: the same six names.
 """

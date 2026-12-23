@@ -1144,9 +1144,9 @@ def sageattn(
         ``attn_fp8qk_f16``, which stages ``SV' = SV/S`` in the prologue and carries ``x S`` in the
         epilogue; it is bit-identical to the old object whenever every ``amax_v <= 448``.
         Where it is used it serves the envelope
-        ``tensor_layout`` of ``"HND"`` or ``"NHD"`` (contiguous, or a physically-NHD view), fp16, ``head_dim == 128``,
-        ``is_causal in {False, True}``, ``smooth_k in {False, True}``, ``return_lse=False``, no
-        ``attn_mask``, no ``smooth_v``, on a ``gfx1201`` device with a resolvable HIP runtime and a
+        ``tensor_layout`` of ``"HND"`` or ``"NHD"`` (contiguous, or a view with addressable strides), fp16 or bf16,
+        ``head_dim`` up to 256, ``is_causal in {False, True}``, ``return_lse=False``, an ``attn_mask`` only when not
+        causal, no ``smooth_v``, on a ``gfx1201`` device with a resolvable HIP runtime and a
         loadable code object.  **Anything else falls back to the pre-existing shipped path** with at
         most one short log line per process and never raises.  ``SAGEATTN_SK1_BACKEND=1`` forces it
         on (and makes a load failure raise); ``=0`` forces it off.  An explicit
@@ -1181,7 +1181,7 @@ def sageattn(
     sk1_i8pv : Optional[bool]
         Serve the call with the int8 Q.K + int8 P.V objects (``attn_i8pv_*``) first.  Default ON.
         ``None`` reads ``SAGEATTN_SK1_I8PV`` (unset: on, falling back to the objects above for a call they
-        do not take: head_dim 64, ``sm_scale <= 0``, fewer than 129 tokens, or a failure).  ``False``
+        do not take: head_dim above 256, ``sm_scale <= 0``, too few keys (below 129 at head_dim 128), or a failure).  ``False``
         skips them for this call; ``True`` is strict (a call they cannot serve raises).  An fp16 call
         with ``sk1_int8=False`` asked for fp8 Q.K and skips them too.
 

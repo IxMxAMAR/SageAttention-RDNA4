@@ -13,22 +13,24 @@ no longer run PR #368's path.**
 
 - **Attention masks** (F196): `sageattn(..., attn_mask=)` takes a bool mask or one added to the scores,
   anything that broadcasts to (B, H, Nq, Nk). ComfyUI finds the new argument by itself and sends masked
-  calls to the kernels: LTX's text cross-attention, Qwen-Image and Ideogram 4 with padded prompts, regional
-  masks. Against PyTorch's attention, which served them before, padding, bool and 0 / -inf masks run
-  2.2–3.7× faster, and 1.08–1.9× faster than comfy-kitchen; a mask with a different bias per score runs
-  1.9–3.0× faster than PyTorch and 0.94–1.36× comfy-kitchen's speed. A mask that hides nothing gives the
+  calls to the kernels: regional prompting nodes, LTX-Video 0.9's text cross-attention, prompts a node has
+  padded. Against PyTorch 2.13's attention, which served them before, padding, bool and 0 / -inf masks run
+  2.2–3.7× faster (1.5–2.5× against 2.15's on four shapes), and 1.08–1.9× faster than comfy-kitchen; a mask
+  with a different bias per score runs 1.9–3.0× faster than PyTorch 2.13 and 0.94–1.36× comfy-kitchen's speed. A mask that hides nothing gives the
   same bits as no mask, a row that may see no key is 0 as under SDPA, and an integer mask is refused. A masked
   call the kernels cannot take runs SDPA with its mask.
 - **Kernels for head_dim 32, 40, 48, 72, 80, 88, 96, 160, 192 and 256** beside 64 and 128 (F193). A
   head dim between two of them is zero-padded to the next. Whole calls take 0.42–0.85 of comfy-kitchen
   0.2.43's time at these head dims (2048–9000 tokens, random inputs, NHD and HND, fp16 and bf16), and
   0.81–0.96 at 64 and 128.
-  Before, SD1.5 (40, 80 and 160), PixArt (72), HunyuanDiT (88) and 256-wide heads ran PR #368's path,
+  Before, calls at these head dims that were too long for SDPA (SD1.5's 40, PixArt's 72, HunyuanDiT's 88, 256-wide
+  heads, SD1.5's 80 and 160 at high resolution) ran PR #368's path,
   which took 2.2–2.4× SDPA's time at 160 and had 0.038 relative error at 256.
 - **Error level with comfy-kitchen's or lower** at these head dims. For 40 to 96, Q and K (not V) go to
   64 or 128 channels before the rotation, which spreads each row's rounding error over more channels
   (F194).
-- **The output at head_dim 64 and 128 is unchanged**: those objects have the machine code of v0.7.2.
+- **The kernels' output at head_dim 64 and 128 is unchanged**: those objects have the machine code of v0.7.2.
+  Masked calls and the calls rerouted below do change.
 - **One limit for short calls: 3·2³⁰ multiply-adds at every head dim** (was 2³¹, and 2³² at head_dim 64).
   Calls below it run SDPA. head_dim 64 calls between 3·2³⁰ and 2³² now use the kernel, head_dim 128 calls
   between 2³¹ and 3·2³⁰ SDPA; measured again after v0.7.2's speed-up (F192).

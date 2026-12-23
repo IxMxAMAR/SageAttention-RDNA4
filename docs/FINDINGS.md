@@ -1857,7 +1857,7 @@ An H3 VAE decode of 22 frames at 768×512 takes 1.371 s with SDPA, 1.316 s with 
 
 **Question.** Short calls go to SDPA below 2³¹ multiply-adds (2³² at head_dim 64), limits measured before F190 made the kernels faster. Where do they cross now, at every head dim?
 
-**Result.** Each call alone with the device synchronized, NHD in and out, median of 30 paired ratios, 6 to 20 heads, A/A twins mostly within 5 %. Kernel time over SDPA time (below 1 means the kernel is faster), the range over fp16, bf16 and two head counts:
+**Result.** With PyTorch 2.13 (F198 has 2.14 and 2.15), each call alone with the device synchronized, NHD in and out, median of 30 paired ratios, 6 to 20 heads, A/A twins mostly within 5 %. Kernel time over SDPA time (below 1 means the kernel is faster), the range over fp16, bf16 and two head counts:
 
 | B·H·Nq·Nk·D | 2^30.25 | 2^30.75 | 2^31.2 | 2^31.6 | 2^32 | 2^32.5 |
 |---|---|---|---|---|---|---|
@@ -1917,17 +1917,17 @@ A/A twins in the timing runs: 126 of 144 within 3 %, all within 0.98–1.11. The
 
 **Question.** A head is rotated unless its largest K channel range is 16× the median one. Is that the right rule?
 
-**Result.** Not always. The H3 VAE's first layer is left unrotated and has 0.0040 relative error where rotating gives 0.0025; always rotating takes a Krea2 first-block capture from 0.0138 to 0.0319. The heads that rotation hurts have nearly all of Q's energy in one channel, which the K-only rule cannot see. The rule also misfires on some of F193's random inputs with spread-out channels: at 48, 64, 96 and 256 one to three seeds in twelve leave a head unrotated and end at 1.5–2.2× comfy-kitchen's error, though the medians are level. Over 31 captures at head_dim 64 and 128, geometric mean error relative to the present rule: always rotate 1.002, never 1.215, the better choice per head 0.949, comfy-kitchen 1.283. A rule that also samples a few rows of Q and compares the predicted noise reaches 0.974, but one Krea2 capture goes from 0.0138 to 0.0217 (comfy-kitchen: 0.0513).
+**Result.** Not always. The H3 VAE's first layer is left unrotated and has 0.0040 relative error where rotating gives 0.0025; always rotating takes a Krea2 first-block capture from 0.0138 to 0.0319. The heads that rotation hurts have nearly all of Q's energy in one channel, which the K-only rule cannot see. The rule also misfires on some of F193's random inputs with spread-out channels: at 48, 64, 96 and 256 one input in twelve leaves a head unrotated and ends at 1.5–2.3× comfy-kitchen's error, though the medians are level. Over 31 captures at head_dim 64 and 128, geometric mean error relative to the present rule: always rotate 1.002, never 1.215, the better choice per head 0.949, comfy-kitchen 1.283. A rule that also samples a few rows of Q and compares the predicted noise reaches 0.974, but one Krea2 capture goes from 0.0138 to 0.0217 (comfy-kitchen: 0.0513).
 
 **Status:** not changed. The better rule helps on average, hurts a known hard case, and would change the output of every model.
 
 ### F196 — Attention masks <sub>(v0.8)</sub>
 
-**Question.** The kernels refused every masked call, so ComfyUI ran those on PyTorch's attention, 2.2–2.8× slower than comfy-kitchen, which takes masks. What does a mask cost in this kernel?
+**Question.** The kernels refused every masked call, so ComfyUI ran those on PyTorch's attention, 1.4–2.7× slower than comfy-kitchen, which takes masks. What does a mask cost in this kernel?
 
 **Result.** Close to nothing where it says 0 or -inf. One launch reads the mask and sorts it into tiles of 16 query rows by 64 keys: seen in full, not seen at all, or mixed. The attention kernel reads one 8-byte word per tile and 128-row block. A tile no row of the block sees is skipped, K and V loads included; a wave that does not see a tile does nothing on it; one that sees it in full runs the unmasked path; only mixed tiles set the hidden keys' scores to -inf before the row maximum. With real masks nearly every tile is one of the first two kinds. The mask may be bool or additive, may repeat over the batch, the heads or the rows (read once then), and an all-true one gives the bits of the unmasked call. A row that may see no key is 0, as under SDPA.
 
-fp16 NHD calls, median paired ratio of ten rounds, A/A twins within 5.5 %, lowest to highest of seven shapes (head_dim 64 to 256, 4352 and 8771 tokens, and cross-attention from 8000 and 12 000 queries to 1024 and 512 keys; the bias on the five self-attention ones):
+fp16 NHD calls with PyTorch 2.13, median paired ratio of ten rounds, A/A twins within 5.5 %, lowest to highest of seven shapes (head_dim 64 to 256, 4352 and 8771 tokens, and cross-attention from 8000 and 12 000 queries to 1024 and 512 keys; the bias on the five self-attention ones):
 
 | mask | faster than SDPA | faster than comfy-kitchen | time against the unmasked call |
 |---|---|---|---|
@@ -1979,7 +1979,7 @@ The basis itself has to be computed per head and applied to Q and K. At equal er
 | 2.15 / ROCm 10.2 | 4.26 | 3.96 | 3.02 | 1.72 | 1.23 | 1.06 | 0.85 |
 | 2.15, bool mask | 3.98 | 1.23 | 2.78 | 1.74 | 1.30 | 1.11 | 0.91 |
 
-The other shapes (head_dim 40 to 160, 12 and 48 heads, 2048 keys, 16 batches of short sequences) cross at 400 to 800 rows with 2.13, 130 to 260 with a mask or causal, and at 800 to 1500 with 2.14 and 2.15. The kernels take the same time under all three; SDPA got faster. At 48 heads and head_dim 128, SDPA with 2.15 against 2.13, and what is left of the kernels' lead, bf16:
+The 128-row masked cell is no slip: that one shape gets a slower SDPA kernel on 2.14 and 2.15 alike. The other shapes (head_dim 40 to 160, 12 and 48 heads, 2048 keys, 16 batches of short sequences) cross at 400 to 800 rows with 2.13, 130 to 260 with a mask or causal, and at 800 to 1500 with 2.14 and 2.15. The kernels take the same time under all three; SDPA got faster. At 48 heads and head_dim 128, SDPA with 2.15 against 2.13, and what is left of the kernels' lead, bf16:
 
 | tokens | 2048 | 4096 | 8771 | 16 384 |
 |---|---|---|---|---|
@@ -2004,8 +2004,8 @@ The kernels built with ROCm 10.2's compiler instead of 10.1's have the same outp
 
 - Reordering the tokens into small space-time blocks, which costs nothing at run time if done once, helps by a fifth.
 - Replacing a skipped tile with averaged keys and values adds 1.5 points for one average per 16 keys and 3 for one per 4: not worth their cost.
-- Exact scores of 4, 8 or 16 of the 128 rows are no way out: on two of four captures no tile could be skipped by them, on the others fewer than with the exact weights. A single row can put real weight on a tile the other rows ignore, and a sample misses it.
-- The tile weights of the previous step find 23 % on the next one, and 20 % three steps later (0 to 49 % by block).
+- Exact scores of 4, 8 or 16 of the 128 rows are no way out: on two of five captures no tile could be skipped by them, on the others fewer than with the exact weights. A single row can put real weight on a tile the other rows ignore, and a sample misses it.
+- The tile weights of step 3 find 23 % on step 4. Three steps later the weights are older: 20 % from step 4 to 7 (0 to 49 % by block), 8 % from step 0 to 3.
 - Step 0 is the densest: 11–25 % even with the exact weights.
 
 An 8-step render would have to run some steps in full to refresh the weights, which leaves an estimated 1.1–1.15× on attention for an error about 1.4× as large.
