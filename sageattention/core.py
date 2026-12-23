@@ -161,9 +161,9 @@ else:
 #: the bf16 objects. A `head_dim == 64` call the int8 P.V objects do not take is a clean refusal
 #: (`bf16_d128_only`): both bf16 fp8 objects are D=128.
 
-#: Short calls go to PyTorch's SDPA. Below 2^31 multiply-adds per call (B*H*Nq*Nk*D), 2^32 at head_dim 64, it takes
-#: less time on gfx12 than any int8 path here, whose quantization and launches cost more than the attention itself,
-#: and it is exact (F185, F189). `SAGEATTN_SDPA_SHORT=0` keeps those calls on the int8 paths.
+#: Short calls go to PyTorch's SDPA. Below 3 * 2^30 multiply-adds per call (B*H*Nq*Nk*D), at every head dim, it takes
+#: less time on gfx12 than the int8 P.V kernels, whose quantization and launches cost more than the attention itself,
+#: and it is exact (F185, F192). `SAGEATTN_SDPA_SHORT=0` keeps those calls on the int8 paths.
 SDPA_SHORT = os.environ.get("SAGEATTN_SDPA_SHORT", "").strip().lower() not in ("0", "false", "no", "off")
 
 from typing import Any, List, Literal, Optional, Tuple, Union
@@ -1118,7 +1118,7 @@ def sageattn(
     - ``num_qo_heads`` must be divisible by ``num_kv_heads``.
     - The tensors `q`, `k`, and `v` must have the dtype ``torch.float16`` or ``torch.bfloat16``
     - All tensors must be on the same cuda device.
-    - On gfx12, a call below 2^31 multiply-adds (B*H*Nq*Nk*D; 2^32 at head_dim 64) without ``return_lse`` runs
+    - On gfx12, a call below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D) without ``return_lse`` runs
       PyTorch's SDPA, which is faster there and exact; ``SAGEATTN_SDPA_SHORT=0`` keeps it on the int8 paths.
 
     sk1_backend : Optional[bool]
@@ -1203,8 +1203,7 @@ def sageattn(
         if SDPA_SHORT and sdpa_ok and q.dtype in (torch.float16, torch.bfloat16):
             hd = 1 if tensor_layout == "HND" else 2
             nq, nk = q.size(3 - hd), k.size(3 - hd)
-            bar = 2 ** 32 if q.size(3) == 64 else 2 ** 31
-            if q.size(0) * q.size(hd) * nq * nk * q.size(3) < bar and not (is_causal and nq != nk):
+            if q.size(0) * q.size(hd) * nq * nk * q.size(3) < 3 * 2 ** 30 and not (is_causal and nq != nk):
                 return _sdpa(q, k, v, tensor_layout, is_causal, sm_scale)
         fast_path_keys = {"value_dtype", "smooth_k", "qk_quant_gran", "pv_accum_dtype", "smooth_v"}
         # ------------------------------------------------------------------ prebuilt SK1

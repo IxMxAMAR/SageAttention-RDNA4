@@ -79,12 +79,13 @@ Each object is `<name>.gfx1201.hsaco` or `<name>.gfx1200.hsaco`, built from `ker
 | `attn_int8qk_f16` | fp16 | int8 | contiguous HND |
 | `attn_int8qk_f16_strided` | fp16 | int8 | strided HND and NHD |
 | `kv_prologue` | fp16, bf16 | | K/V quantization before every call |
-| `attn_i8pv_grp_{f16,bf16}[_strided]` | fp16 / bf16 | int8, one K scale per 16 keys | calls whose every head the prologue flagged; int8 P·V |
-| `attn_i8pv_mix_{f16,bf16}[_strided]` | fp16 / bf16 | int8, per head: 16-key or per-token K | the other calls; int8 P·V |
-| `kv_prologue_i8pv` | fp16, bf16 | | K/V quantization for the `attn_i8pv` objects |
+| `attn_i8pv_grp_{f16,bf16}[_strided][_dN]` | fp16 / bf16 | int8, one K scale per 16 keys | calls whose every head the prologue flagged; int8 P·V |
+| `attn_i8pv_mix_{f16,bf16}[_strided][_dN]` | fp16 / bf16 | int8, per head: 16-key or per-token K | the other calls; int8 P·V |
+| `kv_prologue_i8pv[_dN]` | fp16, bf16 | | K/V quantization for the `attn_i8pv` objects |
 
-The eight `attn_i8pv` objects share one body, `kernels/hip/attn_i8pv.h`; each `.hip` file sets the variant. They and
-`kv_prologue_i8pv` are built with ROCm 10.1's AMD clang 24 (point `SK1_ROCM_DEVEL` at a ROCm 10.1 `_rocm_sdk_devel`):
+The `attn_i8pv` objects without a suffix are for head_dim 128; `_dN` ones are for head_dim N, one of 32, 40, 48, 64, 72, 80,
+88, 96, 160, 192 and 256 (nine objects each: eight kernels and the prologue). All share one body,
+`kernels/hip/attn_i8pv.h`; each `.hip` file sets the variant. They and the `kv_prologue_i8pv` objects are built with ROCm 10.1's AMD clang 24 (point `SK1_ROCM_DEVEL` at a ROCm 10.1 `_rocm_sdk_devel`):
 the same source is ~1.5 % slower with ROCm 10.0's clang 23, which built the other objects. `--check` needs the
 compiler that built the object.
 
@@ -116,7 +117,7 @@ prologue entry points lost their `h34_` prefix (`quant_kv_f16_i8`, `kseq_mean_bf
 code is unchanged: the `.text` of every object is byte-identical to the previous object.
 
 Any change to a kernel has to pass the gates in [METHOD.md](METHOD.md) §3 before it is timed. Those
-are: at most 240 VGPRs, no spills, LDS within budget, and no barrier reachable by only some waves.
+are: at most 240 VGPRs, no spills (the head_dim 256 objects are at 240 and keep a few), LDS within budget, and no barrier reachable by only some waves.
 
 ## 3. Tests and benchmark
 
@@ -140,4 +141,4 @@ The tests cover, in fp16 and bf16:
   `smooth_k`, and a fresh process with an empty Triton cache compiling nothing;
 - `SAGEATTN_SK1_GFX1200=1` changing nothing on a `gfx1201` card;
 - the kernels switched off via `SAGEATTN_SK1_BACKEND=0` or `SAGEATTN_SK1_BF16=0`;
-- head_dim 64 falling back to PR #368's kernel.
+- every head dim up to 256 served by the int8 P·V kernels, NHD bit-identical to HND.

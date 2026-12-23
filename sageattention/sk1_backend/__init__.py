@@ -16,7 +16,7 @@ self-contained `elf64-amdgpu` file with no C++ imports, so the `c10` ABI mismatc
   bf16, head_dim 128, used by default for bf16 input.
 * `kv_prologue`: the HIP KV prologue (`kernels/hip/kv_prologue.hip`), used by default.
 * `attn_i8pv_*` + `kv_prologue_i8pv` (`i8pv.py`): int8 Q.K and int8 P.V, fp16 and bf16, every layout above,
-  causal or not; the `_d64` objects are the same kernels at head_dim 64. Used first by default; a call they do
+  causal or not; the `_dN` objects are the same kernels at head_dim N. Used first by default; a call they do
   not take goes to the objects above.
 
 The objects above the int8 P.V ones are head_dim 128 only: a head_dim 64 call the int8 P.V objects do not take
@@ -208,11 +208,11 @@ SUPPORTED_ARCHS = ("gfx1201", "gfx1200")
 #: The exact envelope `try_sk1_t1` serves; anything else returns `None` (caller falls back).
 #: `contiguous` means "contiguous in its own layout, or a physically-NHD view"
 #: (`sk1_loader._strided_triple`). A bf16 call needs `SK1_BF16`, else it falls back with reason
-#: `"dtype"`. `head_dim` 64 is served by the int8 P.V objects only.
+#: `"dtype"`. A `head_dim` other than 128 is served by the int8 P.V objects only.
 ENVELOPE = dict(
     layout=("HND", "NHD"),
     dtype=("fp16", "bf16"),
-    head_dim=(64, 128),
+    head_dim=(32, 40, 48, 64, 72, 80, 88, 96, 128, 160, 192, 256),
     contiguous=("HND-contiguous", "physically-NHD view (HND or NHD logical order)"),
     causal=(0, 1),
     smooth_k=(False, True),
@@ -388,11 +388,10 @@ def gfx1200_status() -> dict:
         return out
     names = ("attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
              "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
-             "kv_prologue_i8pv", "attn_i8pv_grp_f16_d64", "attn_i8pv_grp_f16_strided_d64", "attn_i8pv_grp_bf16_d64",
-             "attn_i8pv_grp_bf16_strided_d64", "attn_i8pv_mix_f16_d64", "attn_i8pv_mix_f16_strided_d64",
-             "attn_i8pv_mix_bf16_d64", "attn_i8pv_mix_bf16_strided_d64", "kv_prologue_i8pv_d64",
-             "attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16",
-             "attn_fp8qk_bf16_strided", "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
+             "kv_prologue_i8pv")
+    names += tuple("%s_d%d" % (n, d) for d in ENVELOPE["head_dim"] if d != 128 for n in names)
+    names += ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_fp8qk_bf16_strided",
+              "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue")
     return dict(switch=bool(SK1_GFX1200), default_on=bool(SK1_GFX1200_DEFAULT_ON),
                 archs=list(SK1_GFX1200_ARCHS), supported_archs=list(SUPPORTED_ARCHS),
                 base_arch=_SEL_ARCH, selected_now=_arch_now(),
@@ -776,7 +775,7 @@ def _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth
             return r
     q, k, v = qq, kk, vv
     # the three tensors must agree on head_dim, or a D=64 q against a D=128 k would reach the raw launch
-    if q.size(3) not in (64, 128) or k.size(3) != q.size(3) or v.size(3) != q.size(3):
+    if q.size(3) not in ENVELOPE["head_dim"] or k.size(3) != q.size(3) or v.size(3) != q.size(3):
         return "head_dim"
     if q.size(0) != k.size(0) or q.size(0) != v.size(0):
         return "batch"
@@ -811,10 +810,22 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
     raises. A bf16 call never reaches the int8 path.
 
     `bf16=None` reads `SK1_BF16` (`SAGEATTN_SK1_BF16`); `True/False` forces it for this call. A bf16
-    call with the bf16 objects off is refused with `reason="dtype"`; `head_dim == 64` is refused
-    with `bf16_d128_only`.
+    call with the bf16 objects off is refused with `reason="dtype"`; one the int8 P.V objects do not
+    take is refused with `bf16_d128_only` at any head dim but 128.
     """
     global _TRITON_BROKEN
+    # A head dim between two built ones is padded with zeros to the next, which changes no dot product
+    D = int(q.size(-1)) if q.dim() == 4 else 0
+    if 0 < D < ENVELOPE["head_dim"][-1] and D not in ENVELOPE["head_dim"] and k.dim() == v.dim() == 4 \
+            and q.size(-1) == k.size(-1) == v.size(-1):
+        import torch.nn.functional as F
+        from .i8pv import width
+        pad = (0, width(D) - D)
+        out, reason = try_sk1_t1(F.pad(q, pad), F.pad(k, pad), F.pad(v, pad), tensor_layout=tensor_layout,
+                                 is_causal=is_causal, sm_scale=float(sm_scale if sm_scale is not None else D ** -0.5),
+                                 return_lse=return_lse, smooth_k=smooth_k, smooth_v=smooth_v, attn_mask=attn_mask,
+                                 strict=strict, int8=int8, bf16=bf16, i8pv=i8pv)
+        return (out if out is None else out[..., :D]), reason
     reason = _envelope_ok(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, smooth_k,
                           smooth_v, attn_mask)
     if reason is not None:
@@ -840,7 +851,7 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
         qq, kk, vv = q, k, v
     contiguous_hnd = bool(tensor_layout == "HND" and q.is_contiguous() and k.is_contiguous()
                           and v.is_contiguous())
-    d64 = int(qq.size(3)) == 64
+    not_128 = int(qq.size(3)) != 128
     # bf16 has its own object pair (the int8 and fp16 pairs are fp16 only), so it takes precedence
     # over int8; with `SK1_BF16` off a bf16 call returns `"dtype"`
     import torch
@@ -871,13 +882,13 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                            v_strict)
         if out is not None:
             return out, None
-    if is_bf16 and d64:
-        # a D=64 call on a D=128 object would read the wrong KSTRIDE
+    if is_bf16 and not_128:
+        # another head dim on a D=128 object would read the wrong KSTRIDE
         if b_strict or strict:
             raise RuntimeError(
-                "the bf16 SK1 objects (%s / %s) are head_dim 128 only; head_dim is 64"
-                % (SK1_HSACO_NAME_B, SK1_HSACO_NAME_BN))
-        _log_once("bf16 object is head_dim 128 only (head_dim=64)")
+                "the bf16 SK1 objects (%s / %s) are head_dim 128 only; head_dim is %d"
+                % (SK1_HSACO_NAME_B, SK1_HSACO_NAME_BN, int(qq.size(3))))
+        _log_once("bf16 object is head_dim 128 only")
         return None, "bf16_d128_only"
     # the objects below take a single `N` from `q`: a longer K would be silently truncated and a shorter K would
     # read out of bounds
@@ -896,19 +907,19 @@ def try_sk1_t1(q, k, v, *, tensor_layout="HND", is_causal=False, sm_scale=None, 
                           smooth_v=smooth_v, attn_mask=attn_mask, strict=strict, int8=False,
                           bf16=bf16)
 
-    if want_i8 and d64 and not is_bf16:
-        # a D=64 call on a D=128 object would read the wrong KSTRIDE
+    if want_i8 and not_128 and not is_bf16:
+        # another head dim on a D=128 object would read the wrong KSTRIDE
         if i8_strict or strict:
             raise RuntimeError(
-                "the int8 SK1 objects (%s / %s) are head_dim 128 only; head_dim is 64"
-                % (SK1_HSACO_NAME_I8, SK1_HSACO_NAME_I8N))
-        _log_once("int8 object is head_dim 128 only (head_dim=64)")
+                "the int8 SK1 objects (%s / %s) are head_dim 128 only; head_dim is %d"
+                % (SK1_HSACO_NAME_I8, SK1_HSACO_NAME_I8N, int(qq.size(3))))
+        _log_once("int8 object is head_dim 128 only")
         return _i8_fallback()
-    if d64:
+    if not_128:
         if strict:
-            raise RuntimeError("no head_dim-64 SK1 object is shipped")
-        _log_once("no head_dim-64 object is shipped")
-        return None, "no_d64_object"
+            raise RuntimeError("no fallback SK1 object is shipped for head_dim %d" % int(qq.size(3)))
+        _log_once("the fallback SK1 objects are head_dim 128 only")
+        return None, "fallback_d128_only"
     try:
         if is_bf16:
             attn = _load_b(_arch) if contiguous_hnd else _load_bn(_arch)

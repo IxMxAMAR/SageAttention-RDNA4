@@ -11,7 +11,7 @@
 //   I8PV_BF16     1: bf16 Q and O; 0: fp16.
 //   I8PV_NAME     symbol prefix: I8PV_NAME_fwd and I8PV_NAME_fwd_causal.
 //
-// Inputs (from kv_prologue_i8pv[_d64]), with HD the head dim: K8 (BH, N_pad, HD) int8 after the K mean, SK (BH, N_pad)
+// Inputs (from kv_prologue_i8pv[_d64]), with HD the head dim: K8 (BH, N_pad, QW) int8 after the K mean, SK (BH, N_pad)
 // its per-key scale; V8T (BH, HD, N_pad) int8 of (v - vmean) / s_d / f_j, VMEAN (BH, HD); SV (BH, N_pad) holds s_d at
 // [0, HD), the tile flags at [HD, HD + nt), f_j at [HD + nt, HD + 2 nt), the head's rotation flag at HD + 1 + 2 nt
 // and, in head 0's row only, the call flag (every tile of the call took group scales) at HD + 2 nt.
@@ -55,19 +55,52 @@ typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 // The barriers synchronise LDS only: nothing the kernel reads from global memory is written while it runs.
 #define I8PV_SYNC() __barrier(__CLK_LOCAL_MEM_FENCE)
 #define BN 64
-// I8PV_HD is the head dim: 128, or 64 in the attn_i8pv_*_d64 objects, whose .hip files define it.
+// I8PV_HD is the head dim, a multiple of 16 up to 256: 128, or the N of an attn_i8pv_*_dN object, whose .hip file
+// defines it.
 #ifndef I8PV_HD
 #define I8PV_HD 128
 #endif
 #define HD I8PV_HD
-#define DT (HD / 16)        // 16-channel WMMA steps per row
-#define KSTRIDE (HD + 24)
-#if HD == 128
-#define HSCALE 0.08838834764831845f   // 1 / sqrt(128)
+// I8PV_IN is the width of a row of Q and O: HD, or 8 less for the head dims 40, 72 and 88, which run on the HD 48, 80 and
+// 96 kernels with their last 8 channels zero (K8, V8T, VMEAN and SV are HD wide).
+#ifndef I8PV_IN
+#define I8PV_IN HD
+#endif
+#define DT (HD / 16)        // 16-channel WMMA steps per row of P.V
+// QW is the width of Q and K8: HD, or the next power of two for the narrow head dims between two of them. There Q and K
+// are zero-padded before the rotation, which spreads each row's rounding error over more channels, while V and the
+// output keep HD channels.
+#if HD == 48
+#define QW 64
+#elif HD == 80 || HD == 96
+#define QW 128
 #else
-#define HSCALE 0.125f                 // 1 / sqrt(64)
+#define QW HD
+#endif
+#define QT (QW / 16)        // 16-channel WMMA steps per row of Q.K
+#define KSTRIDE (QW + 24)
+// QT = QT2 * QTO, a power of two times an odd factor (1, 3 or 5): the rotation is a Hadamard one over 16 * QT2 dims
+// and a Householder one over the QTO copies
+#define QT2 (QT & -QT)
+#define QTO (QT / QT2)
+#if QT2 == 16
+#define HSCALE 0.0625f                // 1 / sqrt(16 * QT2)
+#elif QT2 == 8
+#define HSCALE 0.08838834764831845f
+#elif QT2 == 4
+#define HSCALE 0.125f
+#else
+#define HSCALE 0.17677669529663689f
+#endif
+#ifndef I8PV_WAVES          // waves per SIMD the register budget is set for
+#define I8PV_WAVES (HD <= 128 ? 8 : HD <= 160 ? 7 : 6)
 #endif
 #define VSTRIDE 72
+// LDS fragment bases held in VGPRs for the whole tile loop: K_BASES of K and one per V_SPAN channels of V. The head_dim
+// 256 mix objects hold fewer and add the rest at use, which takes most spill reloads out of their loop (2-6 % faster;
+// the grp ones have none in the loop).
+#define K_BASES (I8PV_MIX && HD > 192 ? 2 : 4)
+#define V_SPAN (I8PV_MIX && HD > 192 ? 128 : 32)
 #define I8_MAX 127.0f
 #define LOG2E 1.4426950408889634f
 #define P_LOG2 7.9943534f   // log2(255)
@@ -129,14 +162,14 @@ __device__ __forceinline__ float swap16(float x) {
 #endif
 }
 
-// The orthonormal HD-point Hadamard rotation of one Q row, for heads whose K the prologue rotated the same way
-// (Q.K is unchanged; the rotation spreads K's channel outliers over all HD dims before int8). A lane holds dims
+// The orthonormal QW-point Hadamard rotation of one Q row, for heads whose K the prologue rotated the same way
+// (Q.K is unchanged; the rotation spreads K's channel outliers over all QW dims before int8). A lane holds dims
 // 16 dt + 8 lh + e: the e and dt bits rotate in registers, the lh bit with the lane 16 away.
-__device__ __forceinline__ void hadamard_q(float (&qv)[DT][8], int lh) {
+__device__ __forceinline__ void hadamard_q(float (&qv)[QT][8], int lh) {
 #pragma unroll
   for (int s = 1; s < 8; s <<= 1)
 #pragma unroll
-    for (int dt = 0; dt < DT; ++dt)
+    for (int dt = 0; dt < QT; ++dt)
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (!(e & s)) {
@@ -145,9 +178,9 @@ __device__ __forceinline__ void hadamard_q(float (&qv)[DT][8], int lh) {
           qv[dt][e + s] = a - b;
         }
 #pragma unroll
-  for (int s = 1; s < DT; s <<= 1)
+  for (int s = 1; s < QT2; s <<= 1)
 #pragma unroll
-    for (int dt = 0; dt < DT; ++dt)
+    for (int dt = 0; dt < QT; ++dt)
       if (!(dt & s))
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -156,12 +189,26 @@ __device__ __forceinline__ void hadamard_q(float (&qv)[DT][8], int lh) {
           qv[dt + s][e] = a - b;
         }
 #pragma unroll
-  for (int dt = 0; dt < DT; ++dt)
+  for (int dt = 0; dt < QT; ++dt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const float o = __shfl_xor(qv[dt][e], 16, 32);
       qv[dt][e] = (lh ? o - qv[dt][e] : qv[dt][e] + o) * HSCALE;
     }
+#if QTO > 1
+  // I - (2 / QTO) * ones: orthogonal, and its own inverse
+#pragma unroll
+  for (int p = 0; p < QT2; ++p)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      float s = 0.f;
+#pragma unroll
+      for (int o = 0; o < QTO; ++o) s += qv[p + QT2 * o][e];
+      s *= 2.0f / QTO;
+#pragma unroll
+      for (int o = 0; o < QTO; ++o) qv[p + QT2 * o][e] -= s;
+    }
+#endif
 }
 
 template <bool CAUSAL>
@@ -202,15 +249,15 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 
   // ---- Q: raw 16-bit -> int8, one scale per token ----
   qo8_t qh[DT];
-  float qv[DT][8];
+  float qv[QT][8];
 #if I8PV_STRIDED
   const qo_t* qp = Q + qbase + (size_t)qrow * (size_t)q_rstride + 8 * lh;
 #else
-  const qo_t* qp = Q + (bh * Nq + qrow) * HD + 8 * lh;
+  const qo_t* qp = Q + (bh * Nq + qrow) * I8PV_IN + 8 * lh;
 #endif
 #pragma unroll
   for (int dt = 0; dt < DT; ++dt) {
-    if (qrow < Nq) {
+    if (qrow < Nq && (I8PV_IN == HD || 16 * dt + 8 * lh < I8PV_IN)) {
       qh[dt] = *(const qo8_t*)(qp + 16 * dt);
     } else {
 #pragma unroll
@@ -219,43 +266,49 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
     for (int e = 0; e < 8; ++e) qv[dt][e] = (float)qh[dt][e];
   }
+#pragma unroll
+  for (int dt = DT; dt < QT; ++dt)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) qv[dt][e] = 0.f;
   if (SV[bh * N_pad + HD + 2 * n_tiles + 1] != 0.f) hadamard_q(qv, lh);
   float amax = 0.f;
 #pragma unroll
-  for (int dt = 0; dt < DT; ++dt)
+  for (int dt = 0; dt < QT; ++dt)
 #pragma unroll
     for (int e = 0; e < 8; ++e) amax = max_keep_nan(amax, fabsf(qv[dt][e]));
   amax = max_keep_nan(amax, __shfl_xor(amax, 16, 32));
   amax = max_keep_nan(amax, 1e-12f);
   const float qinv = I8_MAX / amax;
   const float c_q = sm_scale * LOG2E * (amax / I8_MAX);
-  i32x2 qf[DT];
+  i32x2 qf[QT];
 #pragma unroll
-  for (int dt = 0; dt < DT; ++dt) {
+  for (int dt = 0; dt < QT; ++dt) {
     float v[8];
 #pragma unroll
     for (int e = 0; e < 8; ++e) v[e] = clamp127(rintf(qv[dt][e] * qinv));
     qf[dt] = (i32x2){pk4i(v[0], v[1], v[2], v[3]), pk4i(v[4], v[5], v[6], v[7])};
   }
 
-  // The LDS fragment bases (4 of K, DT / 2 of V: a ds_load_2addr offset reaches 2040 bytes) held in VGPRs for the
-  // whole tile loop. Computed inside the loop, clang forms 3 of each again every tile.
-  unsigned ldk[4], ldv[DT / 2];
+  // The LDS fragment bases (a ds_load_2addr offset reaches 2040 bytes) held in VGPRs for the whole tile loop.
+  // Computed inside the loop, clang forms 3 of K's and 3 of V's again every tile.
+  unsigned ldk[K_BASES], ldv[(HD + V_SPAN - 1) / V_SPAN];
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    ldk[q] = (unsigned)(lr * KSTRIDE + 8 * lh + q * 16 * KSTRIDE);
+  for (int q = 0; q < K_BASES; ++q) {
+    ldk[q] = (unsigned)(lr * KSTRIDE + 8 * lh + q * (BN / K_BASES) * KSTRIDE);
     asm volatile("" : "+v"(ldk[q]));
   }
 #pragma unroll
-  for (int q = 0; q < DT / 2; ++q) {
-    ldv[q] = (unsigned)(BN * KSTRIDE + lr * VSTRIDE + 8 * lh + q * 32 * VSTRIDE);
+  for (int q = 0; q < (HD + V_SPAN - 1) / V_SPAN; ++q) {
+    ldv[q] = (unsigned)(BN * KSTRIDE + lr * VSTRIDE + 8 * lh + q * V_SPAN * VSTRIDE);
     asm volatile("" : "+v"(ldv[q]));
   }
   // likewise the thread's V staging address and the base of the staged scales
 #if HD == 128
   unsigned ldvd = (unsigned)(BN * KSTRIDE + (tid >> 1) * VSTRIDE + (tid & 1) * 32);
-#else
+#elif HD % 64 == 0
   unsigned ldvd = (unsigned)(BN * KSTRIDE + (tid >> 2) * VSTRIDE + (tid & 3) * 16);
+#else
+  unsigned ldvd = (unsigned)(BN * KSTRIDE + (tid >> 3) * VSTRIDE + (tid & 7) * 8);
 #endif
   asm volatile("" : "+v"(ldvd));
 #if !I8PV_RUNS
@@ -274,12 +327,22 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #if HD == 128
   unsigned st_ko = (unsigned)((tid >> 2) * HD + (tid & 3) * 32);
   unsigned st_vo = (unsigned)(tid >> 1) * (unsigned)N_pad + (unsigned)((tid & 1) * 32);
-#else
-  unsigned st_ko = (unsigned)((tid >> 2) * HD + (tid & 3) * 16);
+#elif HD % 64 == 0
+  unsigned st_ko = (unsigned)((tid >> 2) * HD + (tid & 3) * (HD / 4));
   unsigned st_vo = (unsigned)(tid >> 2) * (unsigned)N_pad + (unsigned)((tid & 3) * 16);
+#elif HD % 32
+  // K: QW / 4 contiguous bytes of one key per thread. V: HD * 8 pieces of 8 bytes, a thread takes pieces tid,
+  // tid + 256, ... below that
+  constexpr int NP = (HD + 31) / 32;
+  unsigned st_ko = (unsigned)((tid >> 2) * QW + (tid & 3) * (QW / 4));
+  unsigned st_vo = (unsigned)(tid >> 3) * (unsigned)N_pad + (unsigned)((tid & 7) * 8);
+  const bool last = tid < HD * 8 - 256 * (NP - 1);
+#else
+  unsigned st_ko = (unsigned)((tid >> 2) * QW + (tid & 3) * (QW / 4));
+  unsigned st_vo = (unsigned)(tid >> 3) * (unsigned)N_pad + (unsigned)((tid & 7) * 8);
 #endif
   unsigned st_so = (unsigned)(16 * tid);
-  uint64_t st_kb = (uint64_t)(K8 + bh * N_pad * HD);
+  uint64_t st_kb = (uint64_t)(K8 + bh * N_pad * QW);
   uint64_t st_vb = (uint64_t)(V8T + bh * HD * N_pad);
   uint64_t st_sb = (uint64_t)(SK + bh * N_pad);
   auto stage = [&](int j) {
@@ -291,7 +354,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     asm volatile("" : "+v"(st_ko));
     asm volatile("" : "+v"(st_vo));
     asm volatile("" : "+v"(st_so));
-    st_kb = kbj + BN * HD;
+    st_kb = kbj + BN * QW;
     st_vb = vbj + BN;
     st_sb = sbj + BN * sizeof(float);
 #if HD == 128
@@ -307,7 +370,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     *(u32x2*)(vd + 8) = vr0.zw;
     *(u32x2*)(vd + 16) = vr1.xy;
     *(u32x2*)(vd + 24) = vr1.zw;
-#else
+#elif HD == 64
     // 64 keys x 64 bytes of K and 64 channels x 64 keys of V: 16 bytes of each per thread
     const u32x4 kr = *(g_u32x4*)(kbj + st_ko);
     const u32x4 vr = *(g_u32x4*)(vbj + st_vo);
@@ -317,6 +380,62 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
     uint8_t* vd = sAll + ldvd;
     *(u32x2*)(vd + 0) = vr.xy;
     *(u32x2*)(vd + 8) = vr.zw;
+#elif HD % 32
+    typedef const u32x2 __attribute__((address_space(1))) g_u32x2;
+    u32x4 kr[QW / 64];
+    u32x2 vr[NP];
+#pragma unroll
+    for (int i = 0; i < QW / 64; ++i) kr[i] = *(g_u32x4*)(kbj + st_ko + 16 * i);
+#pragma unroll
+    for (int i = 0; i < NP; ++i)
+      if (i < NP - 1 || last) vr[i] = *(g_u32x2*)(vbj + (uint64_t)(32 * i) * (uint64_t)N_pad + st_vo);
+    uint8_t* kd = &sK[(tid >> 2) * KSTRIDE + (tid & 3) * (QW / 4)];
+#pragma unroll
+    for (int i = 0; i < QW / 64; ++i) {
+      *(u32x2*)(kd + 16 * i) = kr[i].xy;
+      *(u32x2*)(kd + 16 * i + 8) = kr[i].zw;
+    }
+#pragma unroll
+    for (int i = 0; i < NP; ++i)
+      if (i < NP - 1 || last) *(u32x2*)(sAll + ldvd + i * 32 * VSTRIDE) = vr[i];
+#else
+    // K: QW / 4 contiguous bytes of one key per thread. V: a 16-byte piece of one channel in each group of 64
+    // channels, or an 8-byte piece in each group of 32 where HD is not a multiple of 64.
+    typedef const u32x2 __attribute__((address_space(1))) g_u32x2;
+    u32x2 kr[QW / 32], vr[HD / 32];
+#pragma unroll
+    for (int i = 0; i < QW / 64; ++i) {
+      typedef const u32x4 __attribute__((address_space(1), aligned(8))) g_u32x4a8;
+      const u32x4 x = *(g_u32x4a8*)(kbj + st_ko + 16 * i);
+      kr[2 * i] = x.xy;
+      kr[2 * i + 1] = x.zw;
+    }
+#if HD % 64 == 0
+#pragma unroll
+    for (int i = 0; i < HD / 64; ++i) {
+      const u32x4 x = *(g_u32x4*)(vbj + (uint64_t)(64 * i) * (uint64_t)N_pad + st_vo);
+      vr[2 * i] = x.xy;
+      vr[2 * i + 1] = x.zw;
+    }
+#else
+#if QW % 64
+    kr[QW / 32 - 1] = *(g_u32x2*)(kbj + st_ko + 16 * (QW / 64));
+#endif
+#pragma unroll
+    for (int i = 0; i < HD / 32; ++i) vr[i] = *(g_u32x2*)(vbj + (uint64_t)(32 * i) * (uint64_t)N_pad + st_vo);
+#endif
+    uint8_t* kd = &sK[(tid >> 2) * KSTRIDE + (tid & 3) * (QW / 4)];
+    uint8_t* vd = sAll + ldvd;
+#pragma unroll
+    for (int i = 0; i < QW / 32; ++i) *(u32x2*)(kd + 8 * i) = kr[i];
+#pragma unroll
+    for (int i = 0; i < HD / 32; ++i) {
+#if HD % 64 == 0
+      *(u32x2*)(vd + (i / 2) * 64 * VSTRIDE + (i & 1) * 8) = vr[i];
+#else
+      *(u32x2*)(vd + i * 32 * VSTRIDE) = vr[i];
+#endif
+    }
 #endif
     if (tid < 16)
       *(f32x4*)&sS[4 * tid] = *(g_f32x4*)(sbj + st_so);
@@ -387,10 +506,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
         for (int e = 0; e < 8; ++e) sci[st][kk][e] = (grp || dyn) ? MAGIC_I : 0;
 #pragma unroll
-      for (int dt = 0; dt < DT; ++dt)
+      for (int dt = 0; dt < QT; ++dt)
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-          const i32x2 a = *(const i32x2*)(sAll + ldk[st * 2 + kk] + dt * 16);
+          const int row = st * 32 + kk * 16, per = BN / K_BASES;
+          const i32x2 a = *(const i32x2*)(sAll + ldk[row / per] + row % per * KSTRIDE + dt * 16);
           sci[st][kk] = wmma_i8(a, qf[dt], sci[st][kk]);
         }
       // two accumulators in flight, without every K fragment hoisted ahead of them
@@ -522,7 +642,7 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       for (int st = 0; st < 2; ++st)
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-          const i32x2 b = *(const i32x2*)(sAll + ldv[nt / 2] + (nt & 1) * 16 * VSTRIDE + st * 32 + kk * 16);
+          const i32x2 b = *(const i32x2*)(sAll + ldv[nt * 16 / V_SPAN] + nt * 16 % V_SPAN * VSTRIDE + st * 32 + kk * 16);
           t = wmma_i8u8(b, pa[st][kk], t);
         }
 #pragma unroll
@@ -595,10 +715,11 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
 #pragma unroll
       for (int e = 0; e < 8; ++e) o[e] = (qo_t)(acc[nt][e] * inv * vsv[e] + vmv[e]);
 #endif
+      if (I8PV_IN != HD && d0 >= I8PV_IN) continue;
 #if I8PV_STRIDED
       *(qo8_t*)(O + obase + (size_t)qrow * (size_t)o_rstride + d0) = o;
 #else
-      *(qo8_t*)(O + (bh * Nq + qrow) * HD + d0) = o;
+      *(qo8_t*)(O + (bh * Nq + qrow) * I8PV_IN + d0) = o;
 #endif
     }
   }
@@ -620,12 +741,12 @@ __device__ __forceinline__ void i8pv_body(const qo_t* __restrict__ Q, const uint
       const uint8_t *__restrict__ V8T, const float *__restrict__ SV, const float *__restrict__ VMEAN, \
       qo_t *__restrict__ O, int H, int Nq, int Nk, int N_pad, float sm_scale I8PV_SARGS
 
-extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(I8PV_WAVES, I8PV_WAVES)))
 I8PV_CAT(I8PV_NAME, _fwd)(I8PV_ARGS) {
   i8pv_body<false>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS);
 }
 
-extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(I8PV_WAVES, I8PV_WAVES)))
 I8PV_CAT(I8PV_NAME, _fwd_causal)(I8PV_ARGS) {
   i8pv_body<true>(Q, K8, SK, V8T, SV, VMEAN, O, H, Nq, Nk, N_pad, sm_scale I8PV_SPASS);
 }

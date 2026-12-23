@@ -4,25 +4,33 @@ Quantized attention for AMD Radeon RX 9070 / RX 9070 XT (RDNA4, `gfx1201`) on Wi
 when built from source. It is a drop-in build of the `sageattention` package: ComfyUI users get it
 through the usual `--use-sage-attention` switch, with no node and no code change.
 
-> **v0.6 is as fast as ComfyUI's own int8 attention, comfy-kitchen (`--use-ck-attention`), and more
-> accurate.** On contiguous input the two are level; on the strided layout ComfyUI passes from 8.8k
-> tokens this package is 4–5 % faster, on MiniMax-H3's fused QKV 2–3 %, and through ComfyUI's own
-> attention functions on Krea2's calls 2 %. Its median error on 18 real captures is 0.0043 against
-> comfy-kitchen's 0.0049, and 1.3–3.7× lower on Krea2's first block. It also has a causal mode, which
-> comfy-kitchen does not.
+> **v0.8 is faster than ComfyUI's own int8 attention, comfy-kitchen (`--use-ck-attention`), at every
+> head size from 32 to 256** on calls without an attention mask, with about the same error or less. At head_dim 128 (Krea2, Flux, Wan) a call
+> takes 0.81–0.95 of comfy-kitchen's time, at 64 (SDXL, SD3.5) 0.87–0.96, at 40, 80 and 160 (SD1.5) 0.42–0.85,
+> at 256 0.69–0.83. Its median error on 18 real captures at head_dim 128 is 0.0043 against 0.0049. It also
+> has a causal mode, which comfy-kitchen does not. comfy-kitchen takes attention masks, which this package does not:
+> ComfyUI runs those calls on PyTorch's attention ([Limitations](#limitations)).
 
 Against the gfx12 port in [SageAttention PR #368](https://github.com/thu-ml/SageAttention/pull/368),
 which this package builds on and falls back to, it is 1.2–1.4× faster on non-causal attention and
-1.5–2.3× faster on causal attention, in fp16 and bf16, measured over the full call, with a third of
-its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.4× faster non-causal and
-2.6–3.2× faster causal. Calls too short to gain from int8 are handed to SDPA.
+1.6–2.4× faster on causal attention, in fp16 and bf16, measured over the full call, with a third of
+its error in fp16 and about half in bf16. Against PyTorch SDPA it is 2.2–2.5× faster non-causal and
+2.8–3.4× faster causal. Calls too short to gain from int8 are handed to SDPA.
+
+## What's new in v0.8
+
+- **Kernels for every head size up to 256.** SD1.5 (40, 80, 160), PixArt (72), HunyuanDiT (88) and 256-wide
+  heads now run the int8 kernels instead of PR #368's path. [Every size against comfy-kitchen](#every-head-size).
+- **The output at head_dim 64 and 128 is unchanged** from v0.7.2.
+- **The limit under which short calls go to SDPA** is now 3·2³⁰ multiply-adds at every head size (it was
+  2³¹, and 2³² at head_dim 64).
+- **A wheel for Python 3.13** (PyTorch 2.13).
 
 ## What's new in v0.7.2
 
 - **The default kernels are faster with the same output bits.** Against v0.7.1 a whole call takes
   0.94 of the time at Krea2's 8771 tokens (fp16 and bf16), 0.97 in NHD and on a 27 280-token fused
-  call, 0.91–0.93 at 4096 tokens, and about 0.91 at head_dim 64. The comparisons with PR #368,
-  comfy-kitchen and SDPA further down were measured before this and are not updated.
+  call, 0.91–0.93 at 4096 tokens, and about 0.91 at head_dim 64.
 - The output is bit-identical to v0.7.1 on all 18 real captures and every other shape tested.
 - The first full release with the head_dim 64 kernels of the v0.7.1 pre-release, described next.
 
@@ -83,23 +91,43 @@ why and how each cell was measured.
 ### Against comfy-kitchen (`--use-ck-attention`)
 
 comfy-kitchen's time divided by this package's: **above 1 means this package is faster.** Same
-tensors, comfy-kitchen 0.2.41, torch 2.13, B=1, H=48, D=128, non-causal; A/A twins within 0.5 %.
+tensors, comfy-kitchen 0.2.43, torch 2.13, B=1, H=48, D=128, non-causal; A/A twins within 0.7 %.
 
 | | N = 4 096 | 8 771 | 16 384 |
 |---|---|---|---|
-| fp16, contiguous HND | 1.002 | 1.009 | 1.013 |
-| bf16, contiguous HND | 1.005 | 1.007 | 1.006 |
-| fp16, NHD as ComfyUI passes it | 0.998 | 1.046 | 1.038 |
-| MiniMax-H3 fused QKV, bf16, H=56, at N = 27 280 / 31 248 / 61 488 | 1.032 | 1.030 | 1.023 |
+| fp16, contiguous HND | 1.074 | 1.077 | 1.067 |
+| bf16, contiguous HND | 1.080 | 1.070 | 1.061 |
+| fp16, NHD as ComfyUI passes it | 1.064 | 1.087 | 1.072 |
+| MiniMax-H3 fused QKV, bf16, H=56, at N = 27 280 / 31 248 / 61 488 | 1.06 | 1.05 | 1.05 |
 
 For NHD input ComfyUI hands comfy-kitchen transposed views and copies its HND output back into NHD,
-and that copy is counted, because it is part of what `--use-ck-attention` costs. Through ComfyUI's
-own attention functions on Krea2's calls (8 776 tokens, NHD) the ratio is 1.024 in fp16 and bf16.
-On Krea2's real 8 771-token activations the two are level (0.997–1.008); on 1 056-token calls this
-package is 1–7 % faster, and on 288-token calls, which it hands to SDPA, 2.2–2.4× faster.
-comfy-kitchen has no causal mode.
+and that copy is counted, because it is part of what `--use-ck-attention` costs. comfy-kitchen has no
+causal mode. In a full Krea2 render with v0.6 the two took the same time per step
+([below](#in-a-real-render)); that has not been measured again.
 
-In a full Krea2 render the two take the same time per step ([below](#in-a-real-render)).
+### Every head size
+
+This package's time divided by comfy-kitchen 0.2.43's (**below 1 means this package is faster**), whole calls
+of 2048, 4096 and 9000 tokens in fp16 and bf16 on random inputs, lowest to highest of the six; and the median
+relative error of each against fp64 attention, on 24 random inputs and on 13 real Krea2 and Klein captures cut
+to that width, each in fp16 and bf16 (F193).
+
+| head_dim | time, NHD as ComfyUI passes it | time, contiguous HND | error, random: this / comfy-kitchen | error, real: this / comfy-kitchen |
+|---|---|---|---|---|
+| 32 | 0.56–0.62 | 0.59–0.66 | 0.0240 / 0.0243 | 0.0086 / 0.0100 |
+| 40 | 0.76–0.85 | 0.74–0.83 | 0.0224 / 0.0224 | 0.0093 / 0.0100 |
+| 48 | 0.70–0.79 | 0.76–0.80 | 0.0251 / 0.0248 | 0.0060 / 0.0071 |
+| 64 | 0.87–0.93 | 0.91–0.96 | 0.0303 / 0.0297 | 0.0077 / 0.0087 |
+| 72 | 0.64–0.72 | 0.65–0.71 | 0.0259 / 0.0255 | 0.0051 / 0.0058 |
+| 80 | 0.69–0.77 | 0.71–0.76 | 0.0265 / 0.0255 | 0.0055 / 0.0062 |
+| 88 | 0.68–0.76 | 0.67–0.76 | 0.0283 / 0.0285 | 0.0045 / 0.0055 |
+| 96 | 0.61–0.75 | 0.61–0.78 | 0.0270 / 0.0278 | 0.0052 / 0.0061 |
+| 128 | 0.81–0.94 | 0.89–0.95 | 0.0322 / 0.0322 | 0.0050 / 0.0059 |
+| 160 | 0.42–0.58 | 0.42–0.58 | 0.0313 / 0.0380 | — |
+| 192 | 0.47–0.49 | 0.47–0.51 | 0.0362 / 0.0393 | — |
+| 256 | 0.69–0.73 | 0.71–0.83 | 0.0354 / 0.0363 | — |
+
+comfy-kitchen has kernels 64, 128 and 256 wide and pads the other sizes up to them.
 
 ### Against PR #368 and PyTorch SDPA
 
@@ -109,12 +137,12 @@ means faster. B=1, H=48, D=128, contiguous HND, median of 15 interleaved repetit
 
 | N | fp16 non-causal | fp16 causal | bf16 non-causal | bf16 causal |
 |---|---|---|---|---|
-| 4096 | 0.78 | 0.68 | 0.77 | 0.65 |
-| 8771 | 0.73 | 0.44 | 0.74 | 0.43 |
-| 16384 | 0.85 | 0.52 | 0.85 | 0.52 |
+| 4096 | 0.73 | 0.64 | 0.72 | 0.61 |
+| 8771 | 0.70 | 0.42 | 0.70 | 0.41 |
+| 16384 | 0.80 | 0.50 | 0.80 | 0.49 |
 
-MiniMax-H3's fused-QKV views (bf16, H=56): 0.79 / 0.80 / 0.82 at N = 27 280 / 31 248 / 61 488.
-Against PyTorch SDPA the full call is 2.2–2.4× faster non-causal, 2.6–3.2× causal and 2.4–2.5× on
+MiniMax-H3's fused-QKV views (bf16, H=56): 0.76 / 0.77 / 0.80 at N = 27 280 / 31 248 / 61 488.
+Against PyTorch SDPA the full call is 2.2–2.5× faster non-causal, 2.8–3.4× causal and 2.6–2.6× on
 H3's views.
 
 ### In a real render
@@ -134,7 +162,7 @@ the two attentions take the same time. The node's per-token fp8 layers save 11 %
 ### Short calls and the first call
 
 Each call timed on its own (synchronized, median of 40), fp16, B=1, H=48, D=128, non-causal, time
-divided by PR #368's. Calls below 2³¹ multiply-adds (B·H·Nq·Nk·D, here up to 512 tokens) run
+divided by PR #368's. Calls below 3·2³⁰ multiply-adds (B·H·Nq·Nk·D, here up to 512 tokens) run
 PyTorch's SDPA, which is faster there than any int8 path, and exact. Single calls this short vary by
 about ±5 % from run to run (an A/A twin of v0.6 read 0.30 / 0.35 / 0.64 / 0.79 / 0.78 / 0.76).
 
@@ -202,23 +230,24 @@ same checkpoint and seed.
 
 The prebuilt wheels target exactly this stack:
 
-- Windows 10/11, Python 3.12
+- Windows 10/11, Python 3.12, or 3.13 with PyTorch 2.13
 - AMD Radeon RX 9070 or RX 9070 XT (`gfx1201`); the RX 9060 XT (`gfx1200`) is opt in, see below
 - PyTorch `2.13.0+rocm10.0.0`, `2.14.0+rocm10.1.0` or `2.15.0+rocm10.2.0` (the ROCm Python packages
   AMD publishes for gfx120X), installed with its `[device-gfx1201]` extra. There is one wheel for each;
-  the ones with `-214-` and `-215-` in their names are for 2.14 and 2.15
+  the ones with `-214-` and `-215-` in their names are for 2.14 and 2.15, the `cp313` one is for Python 3.13
 
 Download the wheel for your PyTorch from [Releases](../../releases) and install it into the Python
 environment that runs your models. For ComfyUI that means ComfyUI's own venv. Close ComfyUI first.
 
 ```
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-cp312-cp312-win_amd64.whl       # PyTorch 2.13
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
-python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.10-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.11-cp312-cp312-win_amd64.whl       # PyTorch 2.13
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.11-214-cp312-cp312-win_amd64.whl   # PyTorch 2.14
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.11-215-cp312-cp312-win_amd64.whl   # PyTorch 2.15
+python -m pip install --no-deps sageattention-2.2.0+amd.gfx12.11-cp313-cp313-win_amd64.whl       # PyTorch 2.13, Python 3.13
 ```
 
 `python -c "import torch; print(torch.__version__)"` tells you which PyTorch you have. The kernels
-in all three wheels compute bit-identical output; calls short enough to run SDPA use PyTorch's own
+in all four wheels compute bit-identical output; calls short enough to run SDPA use PyTorch's own
 kernel, which can differ between PyTorch versions. Installed next to the wrong PyTorch, the import
 stops and names the version it needs. Without the `amd-torch-device-gfx1201` package that the
 `[device-gfx1201]` extra installs, PyTorch's own kernels fail with `hipErrorInvalidKernelFile`. `--no-deps` keeps pip from touching your PyTorch
@@ -243,41 +272,41 @@ out = sageattn(q, k, v, tensor_layout="HND", is_causal=False)   # q, k, v: (B, H
 
 ComfyUI: start it with `--use-sage-attention`.
 
-A call below 2³¹ multiply-adds (B·H·Nq·Nk·D; 2³² at head_dim 64) without `return_lse` runs PyTorch's SDPA, and so does
+A call below 3·2³⁰ multiply-adds (B·H·Nq·Nk·D) without `return_lse` runs PyTorch's SDPA, and so does
 a call that needs gradients, an empty call, or a call on a gfx12 card the PR #368 extension was not
 built for. The hand-written kernels take a larger call when **all** of these hold; anything else goes
 to the gfx12 kernel from PR #368, with the same results contract:
 
 - the GPU is `gfx1201` (or `gfx1200` with `SAGEATTN_SK1_GFX1200=1`), the HIP runtime resolves,
   and the code object loads;
-- fp16 or bf16 inputs and head_dim 128, or 64 for the int8 P·V kernels;
+- fp16 or bf16 inputs and a head_dim up to 256 for the int8 P·V kernels, 128 for the older ones;
 - HND or NHD layout, contiguous or any view whose strides the kernel can address: the last axis
   contiguous, strides that are multiples of 8 elements, a 16-byte-aligned start. That covers the
   usual ComfyUI paths and the fused-QKV views MiniMax H3 passes;
 - query length equal to key length, causal or not; or, for the int8 P·V kernels, a non-causal call
-  with any query length against at least 129 keys (65 at head_dim 64);
+  with any query length against enough keys: 129 at head_dim 128, 65 at 64 to 96, 257 at 256;
 - no attention mask, `return_lse=False`, `smooth_v=False`.
 
-A call tries the int8 P·V kernels first (129 keys or more, 65 at head_dim 64, a positive `sm_scale`). Then an fp16
-call tries v0.5's int8 Q·K kernel, then the fp8 kernel, then PR #368's; a bf16 call tries v0.5's
-bf16 kernel, then PR #368's.
+A call tries the int8 P·V kernels first (they need a positive `sm_scale`). Then an fp16 call at head_dim 128
+tries v0.5's int8 Q·K kernel, then the fp8 kernel, then PR #368's; a bf16 one tries v0.5's bf16 kernel, then
+PR #368's. At any other head_dim PR #368's is next.
 
 | environment variable | effect |
 |---|---|
-| `SAGEATTN_SDPA_SHORT` unset | default: calls below 2³¹ multiply-adds (2³² at head_dim 64) run PyTorch's SDPA |
+| `SAGEATTN_SDPA_SHORT` unset | default: calls below 3·2³⁰ multiply-adds run PyTorch's SDPA |
 | `SAGEATTN_SDPA_SHORT=0` | keep them on the int8 paths |
 | `SAGEATTN_SK1_BACKEND` unset | default: use the kernels where they apply, fall back silently elsewhere |
 | `SAGEATTN_SK1_BACKEND=0` | never use them |
 | `SAGEATTN_SK1_BACKEND=1` | strict: raise instead of falling back when the kernels cannot load or the GPU is not `gfx1201` |
 | `SAGEATTN_SK1_I8PV` unset | default: the int8 P·V kernels first, v0.5's kernels for a call they do not take |
 | `SAGEATTN_SK1_I8PV=0` | v0.5's kernels only, bit-identical to v0.5.0 for calls with `smooth_k` on |
-| `SAGEATTN_SK1_I8PV=1` | strict: raise for a call the int8 P·V kernels cannot serve (under 129 keys, 65 at head_dim 64, `sm_scale <= 0`) or when they fail to load |
+| `SAGEATTN_SK1_I8PV=1` | strict: raise for a call the int8 P·V kernels cannot serve (too few keys, `sm_scale <= 0`) or when they fail to load |
 | `SAGEATTN_SK1_INT8` unset | default: int8 Q·K for fp16 calls |
 | `SAGEATTN_SK1_INT8=0` | fp8 Q·K for fp16 calls, bit-identical to v0.1.0 for calls with `smooth_k` on (this also skips the int8 P·V kernels for fp16) |
-| `SAGEATTN_SK1_INT8=1` | strict: raise instead of falling back when the int8 kernel is missing or fails to load, or for a head_dim 64 call |
+| `SAGEATTN_SK1_INT8=1` | strict: raise instead of falling back when the int8 kernel is missing or fails to load, or for a call at another head_dim than 128 |
 | `SAGEATTN_SK1_BF16` unset | default: bf16 calls use the hand-written kernel |
 | `SAGEATTN_SK1_BF16=0` | bf16 calls go to PR #368's path, as in v0.1.0 |
-| `SAGEATTN_SK1_BF16=1` | strict: raise instead of falling back when the bf16 kernel is missing or fails to load, or for a head_dim 64 call |
+| `SAGEATTN_SK1_BF16=1` | strict: raise instead of falling back when the bf16 kernel is missing or fails to load, or for a call at another head_dim than 128 |
 | `SAGEATTN_SK1_PROLOGUE` unset | default: quantize K and V with the prebuilt HIP prologue |
 | `SAGEATTN_SK1_PROLOGUE=triton` | use v0.3.0's Triton prologue instead |
 | `SAGEATTN_SK1_GFX1200=1` | allow the hand-written kernels on an RX 9060 XT (`gfx1200`). Off by default because nobody has run them on that card yet; the device always picks its own builds, so the switch does nothing on a `gfx1201` card |
@@ -353,7 +382,7 @@ layers to it. A call it does not take (other dtypes, a per-channel scale, K or N
 - [docs/FINDINGS.md](docs/FINDINGS.md): every finding, confirmed or refuted, with its numbers.
   F174 is how v0.6 caught up with comfy-kitchen, F182 the rotation that made it more accurate, F175
   the fp8 linear layer, F176 why K is always smoothed, F185 why short calls go to SDPA, F190 what
-  made v0.7.2 faster without changing a bit.
+  made v0.7.2 faster without changing a bit, F193 the other head sizes.
 - [docs/METHOD.md](docs/METHOD.md): how measurements were taken, and the mistakes that shaped
   those rules.
 
@@ -364,9 +393,12 @@ layers to it. A call it does not take (other dtypes, a per-channel scale, K or N
   ([docs/GFX1200-TESTING.md](docs/GFX1200-TESTING.md)). Other GPUs use the fallback path.
 - Every speed and accuracy number here was measured on Windows. Linux results from two testers,
   with torch 2.9.1 and a torch 2.14 nightly, are in [docs/LINUX.md](docs/LINUX.md).
-- The int8 P·V kernels serve head_dim 128 and 64; the older fallback kernels are head_dim 128 only.
-  At head_dim 64, fp16 calls of exactly 2048, 4096 or 8192 tokens are 1.10–1.41× slower than PR #368's
-  fp16 fast path, which has 2.7× the error (F189).
+- The int8 P·V kernels serve head_dim up to 256. A wider head raises an error, as in
+  PR #368, except in calls short enough for SDPA; ComfyUI then uses its own attention. The older fallback kernels
+  are head_dim 128 only. The speeds at the sizes added in v0.8 are on random inputs. At head_dim 64, fp16 calls of
+  exactly 2048 or 4096 tokens take 1.03–1.32× the time of PR #368's fp16 fast path, which has 2.7× the error (F189).
+- No attention masks. ComfyUI sends a masked call to PyTorch's attention, which takes 2.2–2.8× comfy-kitchen's time
+  on it (4352–8771 tokens, head_dim 64 and 128).
 - A causal call with unequal query and key lengths runs PR #368's path.
 - comfy-kitchen is still a little more accurate on one of the 18 captures in fp16 and two in bf16.
 - The int8 P·V objects are built with ROCm 10.1's compiler, the older objects with ROCm 10.0's; both
@@ -388,7 +420,7 @@ v0.5 measured this package against comfy-kitchen and found it behind on both spe
 v0.6 is the answer: int8 for both products, comfy-kitchen's lazy rescale and kernel shape, one K
 scale per 16 keys only where it costs nothing, and a Hadamard rotation on the heads where it helps.
 That made it as fast as comfy-kitchen and more accurate, with a third of PR #368's error. v0.7.1
-runs the same kernel at head_dim 64.
+runs the same kernel at head_dim 64, and v0.8 at every size up to 256.
 
 ## Credits and license
 

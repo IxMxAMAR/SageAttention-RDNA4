@@ -34,11 +34,11 @@ The shipped objects, one per source in `kernels/hip/`:
                                int8 Q.K + int8 P.V; grp serves the calls whose every head kv_prologue_i8pv flags
                                as group-safe, mix the others (one shared body, kernels/hip/attn_i8pv.h)
     kv_prologue_i8pv           the K/V quantisation for the attn_i8pv objects
-    attn_i8pv_*_d64, kv_prologue_i8pv_d64
-                               the same for head_dim 64 (the same sources with I8PV_HD / KVP_HD = 64)
+    attn_i8pv_*_dN, kv_prologue_i8pv_dN
+                               the same for head_dim N of HEAD_DIMS (the same sources with I8PV_HD / KVP_HD = N)
     fp8_rowquant               per-token e4m3 activation quantisation and rescale for sageattention.fp8_linear
 
-The attn_i8pv objects (both head dims), kv_prologue_i8pv[_d64] and fp8_rowquant are built with ROCm 10.1's AMD clang 24 (SK1_ROCM_DEVEL pointing at a
+The attn_i8pv and kv_prologue_i8pv objects (every head dim) and fp8_rowquant are built with ROCm 10.1's AMD clang 24 (SK1_ROCM_DEVEL pointing at a
 ROCm 10.1 `_rocm_sdk_devel`), the older objects with ROCm 10.0's clang 23; `--check` needs the same compiler.
 
 No GPU is needed: the build runs with `HIP_VISIBLE_DEVICES=-1` and never initialises the runtime.
@@ -86,10 +86,9 @@ SHIPPED = ("attn_fp8qk_f16", "attn_fp8qk_f16_strided", "attn_fp8qk_bf16", "attn_
            "attn_int8qk_f16", "attn_int8qk_f16_strided", "kv_prologue",
            "attn_i8pv_grp_f16", "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
            "attn_i8pv_mix_f16", "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided",
-           "kv_prologue_i8pv", "fp8_rowquant",
-           "attn_i8pv_grp_f16_d64", "attn_i8pv_grp_f16_strided_d64", "attn_i8pv_grp_bf16_d64",
-           "attn_i8pv_grp_bf16_strided_d64", "attn_i8pv_mix_f16_d64", "attn_i8pv_mix_f16_strided_d64",
-           "attn_i8pv_mix_bf16_d64", "attn_i8pv_mix_bf16_strided_d64", "kv_prologue_i8pv_d64")
+           "kv_prologue_i8pv", "fp8_rowquant")
+HEAD_DIMS = (32, 40, 48, 64, 72, 80, 88, 96, 160, 192, 256)      # besides 128: kernels/hip/*_dN.hip
+SHIPPED += tuple("%s_d%d" % (n, d) for d in HEAD_DIMS for n in SHIPPED if "i8pv" in n)
 EXTRA_FLAGS = {name: ("-mllvm", "-disable-post-ra") for name in (
     "attn_i8pv_grp_f16_strided", "attn_i8pv_grp_bf16", "attn_i8pv_grp_bf16_strided",
     "attn_i8pv_mix_f16_strided", "attn_i8pv_mix_bf16", "attn_i8pv_mix_bf16_strided")}

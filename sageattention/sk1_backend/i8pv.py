@@ -9,10 +9,11 @@ seeded Q.K on interior tiles); the `mix` object serves any other call, each inte
 names. The one the call flag does not pick returns at once, so the call runs as one launch: two launches that
 split a call's heads leave two partly idle tails.
 
-Contract: fp16 or bf16, head_dim 128 or 64 (the `_d64` objects), sm_scale > 0, q a logical (B, H, Nq, D) view and
-k/v (B, H, Nk, D) views that `strided_view_reason` accepts, N_pad >= D + 2 + 2 * N_pad / 64 for N_pad = Nk rounded up
-to 64 (Nk >= 129 at head_dim 128, Nk >= 65 at 64), (D - 1) * N_pad + 48 < 2^32 (the kernels address a head's V8T as
-a base plus a 32-bit offset: 33.8M keys at head_dim 128), and Nq == Nk for a causal call. Nq may be anything from 1.
+Contract: fp16 or bf16, a head dim of `WIDTHS` (128, and D for the `_dD` objects; `try_sk1_t1` pads the others up),
+sm_scale > 0, q a logical (B, H, Nq, D) view and k/v (B, H, Nk, D) views that `strided_view_reason` accepts,
+N_pad >= W + 2 + 2 * N_pad / 64 for N_pad = Nk rounded up to 64 and W the width V has in the kernels (Nk >= 129 at
+head_dim 128 and 160, 65 at 64 to 96, 193 at 192, 257 at 256), (W - 1) * N_pad + 48 < 2^32 (the kernels address a head's V8T as a base plus
+a 32-bit offset: 33.8M keys at head_dim 128), and Nq == Nk for a causal call. Nq may be anything from 1.
 """
 from __future__ import annotations
 
@@ -24,15 +25,27 @@ import torch
 from .sk1_loader import HipRuntime, _strided_triple, torch_stream
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUFFIX = {128: "", 64: "_d64"}   # object names per head dim
+#: head dim -> the widths its objects compute at: (V and the output, Q.K). Channels past the head dim are zeros the
+#: kernels fill in; Q and K go to the wider width before the rotation (HD and QW in attn_i8pv.h).
+WIDTHS = {32: (32, 32), 40: (48, 64), 48: (48, 64), 64: (64, 64), 72: (80, 128), 80: (80, 128), 88: (96, 128),
+          96: (96, 128), 128: (128, 128), 160: (160, 160), 192: (192, 192), 256: (256, 256)}
 BN = 64
 TAU = 0.25
 K_ROWS = 1024       # rows the K mean is taken from (all of them up to this length)
 TAGS = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 
+def suffix(head_dim):
+    return "" if head_dim == 128 else "_d%d" % head_dim
+
+
 def object_path(name, arch):
     return os.path.join(HERE, "%s.%s.hsaco" % (name, arch or "gfx1201"))
+
+
+def width(head_dim):
+    """The narrowest built head dim that holds `head_dim`, or `None` above the widest."""
+    return min((w for w in WIDTHS if w >= head_dim), default=None)
 
 
 def refusal(q, k, sm_scale):
@@ -40,20 +53,21 @@ def refusal(q, k, sm_scale):
     the caller's envelope), else the reason."""
     if q.dtype not in TAGS:
         return "i8pv_dtype"
-    if q.size(-1) not in SUFFIX:
+    if q.size(-1) not in WIDTHS:
         return "i8pv_head_dim"
     if not sm_scale > 0:
         return "i8pv_scale"
     n_pad = (int(k.size(2)) + BN - 1) // BN * BN
-    if n_pad < q.size(-1) + 2 * (n_pad // BN) + 2:
+    W = WIDTHS[q.size(-1)][0]
+    if n_pad < W + 2 * (n_pad // BN) + 2:
         return "i8pv_short"
-    if (q.size(-1) - 1) * n_pad + 48 >= 1 << 32:
+    if (W - 1) * n_pad + 48 >= 1 << 32:
         return "i8pv_long"
     return None
 
 
 class I8pv:
-    """The objects for one arch. The head_dim 128 prologue loads with it; the head_dim 64 one and each
+    """The objects for one arch. The head_dim 128 prologue loads with it; those of the other head dims and each
     (dtype, layout, head dim) pair of attention objects load on their first call."""
 
     def __init__(self, arch):
@@ -70,7 +84,7 @@ class I8pv:
         fns = self._pro.get(hd)
         if fns is None:
             try:
-                mod = self.rt.load_module(object_path("kv_prologue_i8pv" + SUFFIX[hd], self.arch))
+                mod = self.rt.load_module(object_path("kv_prologue_i8pv" + suffix(hd), self.arch))
                 fns = ({dt: self.rt.get_function(mod, "kv_prologue_i8pv_stats1_" + t) for dt, t in TAGS.items()},
                        {dt: self.rt.get_function(mod, "kv_prologue_i8pv_quant_" + t) for dt, t in TAGS.items()})
             except Exception as e:                                  # noqa: BLE001
@@ -91,7 +105,7 @@ class I8pv:
             try:
                 pair = []
                 for kind in ("grp", "mix"):
-                    name = "attn_i8pv_%s_%s%s%s" % (kind, TAGS[dtype], "_strided" if strided else "", SUFFIX[hd])
+                    name = "attn_i8pv_%s_%s%s%s" % (kind, TAGS[dtype], "_strided" if strided else "", suffix(hd))
                     mod = self.rt.load_module(object_path(name, self.arch))
                     pair.append((self.rt.get_function(mod, name + "_fwd"),
                                  self.rt.get_function(mod, name + "_fwd_causal")))
@@ -104,17 +118,18 @@ class I8pv:
         return fns
 
     def prologue(self, k, v, smooth_k, st):
-        """k, v: logical (B, H, N, 128) views; st: the stream handle. Returns k8, sk, v8t, sv, vmean, n_pad."""
+        """k, v: logical (B, H, N, D) views; st: the stream handle. Returns k8, sk, v8t, sv, vmean, n_pad."""
         B, H, N, D = (int(x) for x in k.shape)
         BH = B * H
+        W, QW = WIDTHS[D]
         n_pad = (N + BN - 1) // BN * BN
         dev = k.device
-        k8 = torch.empty(BH, n_pad, D, dtype=torch.int8, device=dev)
+        k8 = torch.empty(BH, n_pad, QW, dtype=torch.int8, device=dev)
         sk = torch.empty(BH, n_pad, dtype=torch.float32, device=dev)
-        v8t = torch.empty(BH, D, n_pad, dtype=torch.int8, device=dev)
+        v8t = torch.empty(BH, W, n_pad, dtype=torch.int8, device=dev)
         sv = torch.empty(BH, n_pad, dtype=torch.float32, device=dev)
-        kmean = torch.empty(BH, D, dtype=torch.float32, device=dev)
-        vmean = torch.empty(BH, D, dtype=torch.float32, device=dev)
+        kmean = torch.empty(BH, W, dtype=torch.float32, device=dev)
+        vmean = torch.empty(BH, W, dtype=torch.float32, device=dev)
         P, I64 = ctypes.c_void_p, ctypes.c_int64
         strides = [I64(k.stride(0)), I64(k.stride(1)), I64(k.stride(2)), I64(v.stride(0)), I64(v.stride(1)),
                    I64(v.stride(2))]

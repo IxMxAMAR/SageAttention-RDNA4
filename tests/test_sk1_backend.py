@@ -148,8 +148,8 @@ def test_int8_is_the_fp16_default():
 
 
 def test_short_calls_go_to_sdpa():
-    # Below 2^31 multiply-adds (B*H*Nq*Nk*D), 2^32 at head_dim 64, a call is PyTorch's SDPA, bit for bit; larger calls
-    # stay on the kernels.
+    # Below 3 * 2^30 multiply-adds (B*H*Nq*Nk*D) a call is PyTorch's SDPA, bit for bit; calls from there up stay on
+    # the kernels.
     code = """
         import torch
         import torch.nn.functional as F
@@ -163,16 +163,18 @@ def test_short_calls_go_to_sdpa():
         ref = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True,
                                              scale=0.1, enable_gqa=True)
         nhd = out.is_contiguous() and torch.equal(out, ref.transpose(1, 2))
-        q, k, v = r(1, 16, 1024, 128), r(1, 16, 1024, 128), r(1, 16, 1024, 128)
-        large = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
+        q, k, v = r(1, 23, 1024, 128), r(1, 23, 1024, 128), r(1, 23, 1024, 128)
+        below = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
+        q, k, v = r(1, 24, 1024, 128), r(1, 24, 1024, 128), r(1, 24, 1024, 128)
+        at_bar = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
         q, k, v = r(2, 20, 1024, 64), r(2, 20, 1024, 64), r(2, 20, 1024, 64)
         d64 = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
-        q, k, v = r(2, 20, 1536, 64), r(2, 20, 1536, 64), r(2, 20, 1536, 64)
-        d64_large = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
-        print("RESULT", cross, nhd, large, d64, d64_large)
+        q, k, v = r(1, 12, 2048, 64), r(1, 12, 2048, 64), r(1, 12, 2048, 64)
+        d64_at_bar = torch.equal(sageattn(q, k, v), F.scaled_dot_product_attention(q, k, v))
+        print("RESULT", cross, nhd, below, at_bar, d64, d64_at_bar)
     """
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "False", "True", "False"]
-    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False", "False", "False", "False", "False"]
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="1") == ["True", "True", "True", "False", "True", "False"]
+    assert _run_fresh(code, SAGEATTN_SDPA_SHORT="0") == ["False"] * 6
 
 
 def test_int8_switch_off_gives_the_fp8_kernel():
@@ -438,13 +440,56 @@ def test_i8pv_is_more_accurate_than_fp8_pv(causal, dtype):
     assert _rel_rms(new, ref) < 0.8 * _rel_rms(old, ref)
 
 
-@pytest.mark.parametrize("n, scale, head_dim", [(100, None, 128), (1000, -0.05, 128), (60, None, 64)])
+@pytest.mark.parametrize("n, scale, head_dim", [(100, None, 128), (1000, -0.05, 128), (60, None, 64), (60, None, 72), (250, None, 256)])
 def test_i8pv_refusals_fall_back(n, scale, head_dim):
-    # fewer than 129 tokens (65 at head_dim 64) and a negative scale go to the previous objects
+    # too few tokens for the prologue's per-head row (129 at head_dim 128, 65 at 64 to 96, 257 at 256) and a negative scale go to the previous objects
     q, k, v = _rand_qkv(1, 4, n, seed=7, head_dim=head_dim)
     sa = _sageattn()
     out = sa(q, k, v, tensor_layout="HND", sm_scale=scale)
     assert torch.equal(out, sa(q, k, v, tensor_layout="HND", sm_scale=scale, sk1_i8pv=False))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [24, 32, 40, 48, 56, 72, 80, 88, 96, 112, 160, 176, 192, 224, 256])
+def test_i8pv_serves_every_head_dim(head_dim, dtype):
+    # sizes without their own objects are zero-padded to the next one; sk1_i8pv=True raises if the call is not served
+    g = torch.Generator(device="cuda").manual_seed(head_dim)
+    q, k, v = (torch.randn(2, 3, 700, head_dim, device="cuda", dtype=dtype, generator=g) for _ in range(3))
+    sa = _sageattn()
+    for causal, nq in ((False, 700), (True, 700), (False, 130)):
+        ref = F.scaled_dot_product_attention(q[:, :, :nq].double(), k.double(), v.double(), is_causal=causal)
+        out = sa(q[:, :, :nq].contiguous(), k, v, tensor_layout="HND", is_causal=causal, sk1_i8pv=True)
+        assert out.shape == ref.shape and out.dtype == dtype
+        err = float((out.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
+        assert err < 0.018, (causal, nq, err)
+        nhd = sa(*(t.transpose(1, 2).contiguous() for t in (q[:, :, :nq], k, v)), tensor_layout="NHD", is_causal=causal,
+                 sk1_i8pv=True)
+        assert torch.equal(nhd.transpose(1, 2), out)
+
+
+@pytest.mark.parametrize("head_dim", [40, 48, 72, 80, 88, 96, 160, 256])
+def test_i8pv_every_head_dim_keeps_a_nan_and_an_outlier_key(head_dim):
+    g = torch.Generator(device="cuda").manual_seed(head_dim)
+    q, k, v = (torch.randn(1, 4, 600, head_dim, device="cuda", dtype=torch.float16, generator=g) for _ in range(3))
+    k[0, 1, 37] *= 100       # a key far above its 15 neighbours: that tile takes per-token scales
+    q[0, 2, 5, 3] = float("nan")
+    k[0, 3, 7, head_dim - 1] = float("nan")
+    out = _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=True)
+    ref = F.scaled_dot_product_attention(q[:, :2].double(), k[:, :2].double(), v[:, :2].double())
+    assert out[0, 2, 5].isnan().all() and out[0, 3].isnan().all()
+    assert out[0, :2].isfinite().all() and out[0, 2, :5].isfinite().all() and out[0, 2, 6:].isfinite().all()
+    err = (out[0, :2].double() - ref[0]).pow(2).mean((1, 2)).sqrt() / ref[0].pow(2).mean((1, 2)).sqrt()
+    assert float(err[0]) < 0.018 and float(err[1]) < 0.06   # one key owns most of head 1's rows: comfy-kitchen gets 0.02-0.05 there
+
+
+@pytest.mark.parametrize("head_dim", [32, 40, 48])
+def test_i8pv_narrow_heads_take_any_number_of_keys(head_dim):
+    q = torch.randn(1, 4, 300, head_dim, device="cuda", dtype=torch.float16)
+    for nk in (1, 2, 17, 63, 65):
+        k, v = (torch.randn(1, 4, nk, head_dim, device="cuda", dtype=torch.float16) for _ in range(2))
+        ref = F.scaled_dot_product_attention(q.double(), k.double(), v.double())
+        out = _sageattn()(q, k, v, tensor_layout="HND", sk1_i8pv=True)
+        assert float((out.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 0.018, nk
 
 
 def test_i8pv_strict_raises_on_a_refusal():

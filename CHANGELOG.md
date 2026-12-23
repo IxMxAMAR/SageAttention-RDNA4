@@ -5,6 +5,30 @@ version identifier, so every wheel can be traced to the release it came from. Th
 summaries; [docs/FINDINGS.md](docs/FINDINGS.md) has the measurements behind them and
 [docs/METHOD.md](docs/METHOD.md) how they were taken.
 
+## v0.8.0 — 2.2.0+amd.gfx12.11
+
+**The int8 P·V kernels at every head dim up to 256, each faster than comfy-kitchen's on calls without a mask. Models with a head
+dim other than 64 or 128 no longer run PR #368's path.**
+
+- **Kernels for head_dim 32, 40, 48, 72, 80, 88, 96, 160, 192 and 256** beside 64 and 128 (F193). A
+  head dim between two of them is zero-padded to the next. Whole calls take 0.42–0.85 of comfy-kitchen
+  0.2.43's time at these head dims (2048–9000 tokens, random inputs, NHD and HND, fp16 and bf16), and
+  0.81–0.96 at 64 and 128.
+  Before, SD1.5 (40, 80 and 160), PixArt (72), HunyuanDiT (88) and 256-wide heads ran PR #368's path,
+  which took 2.2–2.4× SDPA's time at 160 and had 0.038 relative error at 256.
+- **Error level with comfy-kitchen's or lower** at these head dims. For 40 to 96, Q and K (not V) go to
+  64 or 128 channels before the rotation, which spreads each row's rounding error over more channels
+  (F194).
+- **The output at head_dim 64 and 128 is unchanged**: those objects have the machine code of v0.7.2.
+- **One limit for short calls: 3·2³⁰ multiply-adds at every head dim** (was 2³¹, and 2³² at head_dim 64).
+  Calls below it run SDPA. head_dim 64 calls between 3·2³⁰ and 2³² now use the kernel, head_dim 128 calls
+  between 2³¹ and 3·2³⁰ SDPA; measured again after v0.7.2's speed-up (F192).
+- **head_dim 64 measured on real activations** (F191): H3's video VAE has 0.0020 median error against
+  comfy-kitchen's 0.0030 and PR #368's 0.0086; its image VAE and SDPose are level with comfy-kitchen.
+- **A wheel for Python 3.13** with PyTorch 2.13 (#4).
+- Looked at and not changed: a better rule for which heads to rotate, which lowers the error on average
+  and raises it on a known hard Krea2 capture (F195).
+
 ## v0.7.2 — 2.2.0+amd.gfx12.10
 
 **The int8 P·V kernels and their prologue are 3–9 % faster at head_dim 128 and about 9 % at

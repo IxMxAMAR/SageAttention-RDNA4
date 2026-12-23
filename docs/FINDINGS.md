@@ -1832,3 +1832,91 @@ Not kept:
 - **A byte pack that normalises P instead of rounding it**: up to 9.7× the error.
 
 **Status:** shipped in v0.7.2. The gfx1200 objects are built from the same sources with the same flags and have not been run on that card; the head_dim 64 timings are on random inputs.
+
+## 19. Every head dim (v0.8)
+
+The int8 P·V kernel at the head dims other models use, measured on real head_dim 64 activations first.
+
+### F191 — head_dim 64 on real activations <sub>(v0.8)</sub>
+
+**Question.** F189 and F190 had only random inputs at head_dim 64. What are the error and the time on real ones?
+
+**Result.** 75 captures from a MiniMax-H3 video VAE decode, the H3 image VAE and SDPose (a Stable Diffusion UNet), the calls with at least 65 keys. Relative error against fp64 attention, median, fp16 / bf16:
+
+| | this kernel | PR #368 | comfy-kitchen |
+|---|---|---|---|
+| H3 video VAE | 0.0020 / 0.0027 | 0.0086 / 0.0084 | 0.0030 / 0.0034 |
+| H3 image VAE | 0.0020 / 0.0027 | 0.0114 / 0.0114 | 0.0019 / 0.0026 |
+| SDPose | 0.0026 / 0.0031 | 0.0057 / 0.0060 | 0.0028 / 0.0032 |
+
+An H3 VAE decode of 22 frames at 768×512 takes 1.371 s with SDPA, 1.316 s with this kernel (75.4 dB PSNR against the SDPA decode), 1.324 s with comfy-kitchen (75.9 dB) and 1.430 s with PR #368's path (69.6 dB).
+
+**Status:** confirmed; the v0.7.1 limitation about random inputs is lifted.
+
+### F192 — Where the kernels overtake SDPA <sub>(v0.8)</sub>
+
+**Question.** Short calls go to SDPA below 2³¹ multiply-adds (2³² at head_dim 64), limits measured before F190 made the kernels faster. Where do they cross now, at every head dim?
+
+**Result.** Each call alone with the device synchronized, NHD in and out, median of 30 paired ratios, 5 to 20 heads, A/A twins mostly within 5 %. Kernel time over SDPA time (below 1 means the kernel is faster), the range over fp16, bf16 and two head counts:
+
+| B·H·Nq·Nk·D | 2^30.25 | 2^30.75 | 2^31.2 | 2^31.6 | 2^32 | 2^32.5 |
+|---|---|---|---|---|---|---|
+| head_dim 32 | 1.08–1.26 | 0.91–1.10 | 0.82–0.97 | 0.81–0.91 | 0.77–0.85 | 0.72–0.83 |
+| head_dim 40 | 0.78–1.04 | 0.85–1.01 | 0.76–0.81 | 0.68–0.79 | 0.67–0.73 | 0.64–0.66 |
+| head_dim 48 | 0.97–1.24 | 1.02–1.16 | 0.79–1.00 | 0.76–0.87 | 0.79–0.84 | 0.70–0.78 |
+| head_dim 64 | 1.05–1.27 | 0.90–1.15 | 0.89–1.02 | 0.73–0.99 | 0.71–0.87 | 0.70–0.79 |
+| head_dim 80 | 1.04–1.34 | 0.96–1.17 | 0.95–1.01 | 0.90–0.99 | 0.78–0.86 | 0.76–0.81 |
+| head_dim 96 | 0.99–1.32 | 0.99–1.16 | 0.95–1.06 | 0.90–0.95 | 0.82–0.90 | 0.74–0.76 |
+| head_dim 128 | 1.22–1.26 | 1.13–1.21 | 0.79–1.03 | 0.82–0.99 | 0.76–0.86 | 0.77–0.82 |
+| head_dim 160 | 1.13–1.18 | 0.97–1.17 | 0.86–0.93 | 0.70–0.83 | 0.73–0.79 | 0.64–0.69 |
+| head_dim 192 | 0.99–1.31 | 0.88–1.01 | 0.80–0.95 | 0.60–0.84 | 0.60–0.72 | 0.68–0.72 |
+| head_dim 256 | 1.01–1.16 | 0.88–0.95 | 0.80–0.87 | 0.60–0.77 | 0.53–0.73 | 0.50–0.65 |
+
+**Status:** one limit, 3·2³⁰ (2^31.58), for every head dim. At it the kernel is level or faster everywhere; just under it the two trade places, and SDPA is exact.
+
+### F193 — The kernel at every head dim <sub>(v0.8)</sub>
+
+**Question.** Head dims other than 64 and 128 ran PR #368's path: 2.2–2.4× SDPA's time at 160, about SDPA's time with 0.038 relative error at 256. comfy-kitchen has kernels 64, 128 and 256 wide and pads the others up to them. Does a kernel at the true width win at each?
+
+**Result.** The kernel and prologue now take any head dim that is a multiple of 16 up to 256; there are objects for 32, 40, 48, 64, 72, 80, 88, 96, 128, 160, 192 and 256, and `try_sk1_t1` zero-pads the head dims between them to the next. The 64 and 128 objects' machine code is unchanged. What the other widths needed:
+
+- **A rotation for widths that are not powers of two**: a Hadamard transform over the power-of-two factor and a Householder reflection, I − (2/n)·ones, over the odd one (5 at 160, 3 at 192). It is orthogonal and costs one sum per group.
+- **The register budget per width**: 8 waves per execution unit up to 128, 7 at 160, 6 above. The head_dim 256 `mix` objects reloaded about 7 spilled values per tile; holding one LDS base per 128 channels of V and two of K instead of eight and four takes 2–6 % off their time. The `grp` objects had no spill inside the loop and were 1 % slower that way, so they keep all the bases.
+- **40, 72 and 88 read in place.** Padding those in PyTorch first cost 6–27 % of the call (three copies and a slice). Their objects are the 48, 80 and 96 ones with the last 8 channels taken as zeros where Q, K and V are loaded, and output bit-identical to the padded route.
+
+Time against comfy-kitchen 0.2.43, whole calls on random inputs of 2048, 4096 and 9000 tokens in fp16 and bf16, median of 16 paired ratios per cell, the range over the six cells (below 1 means this package is faster), and median relative error against fp64 attention over 12 random inputs (half N(0,1), half with spread-out channels and large keys) and on real Krea2 and Klein captures cut to that width:
+
+| head_dim | time, NHD as ComfyUI passes it | time, contiguous HND | error, random: this / comfy-kitchen | error, real: this / comfy-kitchen |
+|---|---|---|---|---|
+| 32 | 0.56–0.62 | 0.59–0.66 | 0.0240 / 0.0243 | 0.0086 / 0.0100 |
+| 40 | 0.76–0.85 | 0.74–0.83 | 0.0224 / 0.0224 | 0.0093 / 0.0100 |
+| 48 | 0.70–0.79 | 0.76–0.80 | 0.0251 / 0.0248 | 0.0060 / 0.0071 |
+| 64 | 0.87–0.93 | 0.91–0.96 | 0.0303 / 0.0297 | 0.0077 / 0.0087 |
+| 72 | 0.64–0.72 | 0.65–0.71 | 0.0259 / 0.0255 | 0.0051 / 0.0058 |
+| 80 | 0.69–0.77 | 0.71–0.76 | 0.0265 / 0.0255 | 0.0055 / 0.0062 |
+| 88 | 0.68–0.76 | 0.67–0.76 | 0.0283 / 0.0285 | 0.0045 / 0.0055 |
+| 96 | 0.61–0.75 | 0.61–0.78 | 0.0270 / 0.0278 | 0.0052 / 0.0061 |
+| 128 | 0.81–0.94 | 0.89–0.95 | 0.0322 / 0.0322 | 0.0050 / 0.0059 |
+| 160 | 0.42–0.58 | 0.42–0.58 | 0.0313 / 0.0380 | — |
+| 192 | 0.47–0.49 | 0.47–0.51 | 0.0362 / 0.0393 | — |
+| 256 | 0.69–0.73 | 0.71–0.83 | 0.0354 / 0.0363 | — |
+
+A/A twins in the timing runs: 126 of 144 within 3 %, all within 0.98–1.11. The gfx1200 objects are built from the same sources and have not been run on that card.
+
+**Status:** shipped in v0.8.0.
+
+### F194 — A wider Q·K for the narrow heads <sub>(v0.8)</sub>
+
+**Question.** At the true width the first kernels for 48, 80 and 96 had 1.05–1.23× comfy-kitchen's error. Why, and what does closing it cost?
+
+**Result.** comfy-kitchen pads 48 to 64 and 80 and 96 to 128 before it rotates Q and K, so its Q·K sums the same information over more int8 channels, each with independent rounding: more channels, less noise. The P·V product gains nothing from padding. So only Q and K are padded, to 64 or 128, and rotated there; V and the output keep the true width. The error on random inputs falls to 0.99–1.03× comfy-kitchen's and on real captures to 0.88–0.91×, and the kernels stay faster than comfy-kitchen, whose P·V runs at the padded width too. 160 and 192 were already below comfy-kitchen's error and stay as they are.
+
+**Status:** shipped in v0.8.0.
+
+### F195 — Which heads to rotate <sub>(v0.8)</sub>
+
+**Question.** A head is rotated unless its largest K channel range is 16× the median one. Is that the right rule?
+
+**Result.** Not always. The H3 VAE's first layer is left unrotated and has 0.0040 relative error where rotating gives 0.0025; always rotating takes a Krea2 first-block capture from 0.0138 to 0.0319. The heads that rotation hurts have nearly all of Q's energy in one channel, which the K-only rule cannot see. The rule also misfires on some of F193's random inputs with spread-out channels: at 48, 64, 96 and 256 one to three seeds in twelve leave a head unrotated and end at 1.5–2.2× comfy-kitchen's error, though the medians are level. Over 31 captures at head_dim 64 and 128, geometric mean error relative to the present rule: always rotate 1.002, never 1.215, the better choice per head 0.949, comfy-kitchen 1.283. A rule that also samples a few rows of Q and compares the predicted noise reaches 0.974, but one Krea2 capture goes from 0.0138 to 0.0217 (comfy-kitchen: 0.0513).
+
+**Status:** not changed. The better rule helps on average, hurts a known hard case, and would change the output of every model.

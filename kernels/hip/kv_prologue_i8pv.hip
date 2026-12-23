@@ -29,19 +29,44 @@ typedef _Float16       f16;
 
 #define BN   64        // keys per quant block
 #define NT   256       // quant threads per block: 64 rows x 4 lanes
-// KVP_HD is the head dim: 128 here, 64 in kv_prologue_i8pv_d64.hip, which defines it and includes this file.
+// KVP_HD is the head dim, a multiple of 16 up to 256: 128 here, N in kv_prologue_i8pv_dN.hip, which defines it and
+// includes this file.
 #ifndef KVP_HD
 #define KVP_HD 128
 #endif
 #define HD   KVP_HD
+// KVP_IN is the width of a row of K and V: HD, or 8 less for the head dims 40, 72 and 88 (I8PV_IN in attn_i8pv.h),
+// whose last 8 channels are taken as zeros.
+#ifndef KVP_IN
+#define KVP_IN HD
+#endif
 #define VT   BN        // quant: LDS row stride of the transposed V tile (bytes)
-#define KPL  (HD / 4)       // quant: values per lane (a row is 4 lanes)
-#define SXN  (HD / 8)       // stats1: lanes per row, 8 channels each
-#define SYN  (256 / SXN)    // stats1: rows in flight
-#if HD == 128
-#define HSCALE 0.08838834764831845f   // 1 / sqrt(128)
+// QW is the width of K8, as in attn_i8pv.h: HD, or the next power of two for the head dims K is zero-padded at before
+// the rotation. V keeps HD channels.
+#if HD == 48
+#define QW 64
+#elif HD == 80 || HD == 96
+#define QW 128
 #else
-#define HSCALE 0.125f                 // 1 / sqrt(64)
+#define QW HD
+#endif
+#define KPL  (QW / 4)       // quant: K values per lane (a row is 4 lanes)
+#define WHD  ((HD + 31) / 32 * 32)   // quant: the V row the 4 lanes hold; channels HD .. WHD - 1 are zeros, not stored
+#define VPL  (WHD / 4)      // quant: V values per lane
+#define SXN  (HD / 8)       // stats1: lanes per row, 8 channels each
+#define SYN  (256 / SXN)    // stats1: rows in flight (the 256 - SXN * SYN threads left over stay idle)
+// QW / 32 = J2 * JO, a power of two times an odd factor (1, 3 or 5): the rotation is a Hadamard one over 32 * J2 dims
+// and a Householder one over the JO copies, the same as attn_i8pv.h's
+#define J2   ((QW / 32) & -(QW / 32))
+#define JO   (QW / 32 / J2)
+#if J2 == 8
+#define HSCALE 0.0625f                // 1 / sqrt(32 * J2)
+#elif J2 == 4
+#define HSCALE 0.08838834764831845f
+#elif J2 == 2
+#define HSCALE 0.125f
+#else
+#define HSCALE 0.17677669529663689f
 #endif
 
 // max of two non-negative floats that keeps a NaN (fmaxf drops it): non-negative floats order like their bits,
@@ -125,10 +150,13 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
   }
   // V: every row (its channel max sets the V scale, and a missed outlier would cost its tile 5 bits).
   // K: every `step`-th row; any K mean is exact for attention, so a sample only changes the K ranges.
-  acc_rows<T>(V + vb_, ty, SYN, N, v_sr, vs, vc, mx, mn);
-  acc_rows<T>(K + kb, ty * step, SYN * step, N, k_sr, ks, kc, kmx, kmn);
+  const bool on = SXN * SYN == 256 || ty < SYN;
+  if (on && (KVP_IN == HD || 8 * tx < KVP_IN)) {
+    acc_rows<T>(V + vb_, ty, SYN, N, v_sr, vs, vc, mx, mn);
+    acc_rows<T>(K + kb, ty * step, SYN * step, N, k_sr, ks, kc, kmx, kmn);
+  }
   #pragma unroll
-  for (int t = 0; t < 8; t++) {
+  for (int t = 0; t < 8 && on; t++) {
     rk[ty][8 * tx + t] = (double)ks[t] + (double)kc[t];
     rv[ty][8 * tx + t] = (double)vs[t] + (double)vc[t];
     rmx[ty][8 * tx + t] = mx[t];
@@ -150,7 +178,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
   __shared__ float krg[HD], kmed;
   __syncthreads();
   #pragma unroll
-  for (int t = 0; t < 8; t++) {
+  for (int t = 0; t < 8 && on; t++) {
     rmx[ty][8 * tx + t] = kmx[t];
     rmn[ty][8 * tx + t] = kmn[t];
   }
@@ -167,7 +195,7 @@ __device__ __forceinline__ void stats1_body(const T* __restrict__ K, const T* __
     const int d = threadIdx.x;
     int rank = 0;
     for (int i = 0; i < HD; i++) rank += (krg[i] < krg[d]) || (krg[i] == krg[d] && i < d);
-    if (rank == HD / 2 - 1) kmed = krg[d];
+    if (rank == HD - KVP_IN + KVP_IN / 2 - 1) kmed = krg[d];   // the channels past KVP_IN rank first (-inf)
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -240,7 +268,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
                                            long long k_sb, long long k_sh, long long k_sr,
                                            long long v_sb, long long v_sh, long long v_sr,
                                            float FLOOR, int SUB_MEAN, float TAU) {
-  __shared__ __attribute__((aligned(16))) u8 vt[HD * VT];
+  __shared__ __attribute__((aligned(16))) u8 vt[WHD * VT];
   __shared__ float wred[NT / 32];
   __shared__ float gred[NT / 32];
   __shared__ int tok[NT / 32];
@@ -258,30 +286,30 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   // a padding row reads the last real row; its results are masked through krow, kinv, vmax and finv below, and
   // its codes are forced to 0 where they are written
   const long long nl = live ? n : N - 1;
-  u8* const kdst_row = K8 + ((long long)bh * N_pad + n) * HD;
+  u8* const kdst_row = K8 + ((long long)bh * N_pad + n) * QW;
   const long long nt = N_pad / BN;
 
   // ---- K ----
   float kv[KPL];
   #pragma unroll
   for (int j = 0; j < KPL / 8; j++) {
-    float tmp[8];
-    load8<T>(K + kbase + nl * k_sr + (long long)j * 32 + (long long)q * 8, tmp);
+    float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (KVP_IN == QW || j * 32 + q * 8 < KVP_IN) load8<T>(K + kbase + nl * k_sr + (long long)j * 32 + (long long)q * 8, tmp);
     #pragma unroll
     for (int t = 0; t < 8; t++) kv[j * 8 + t] = tmp[t];
   }
   if (SUB_MEAN) {
     #pragma unroll
     for (int j = 0; j < KPL / 8; j++) {
-      float mu[8];
-      loadf8(MEAN + (long long)bh * HD + j * 32 + q * 8, mu);
+      float mu[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      if (KVP_IN == QW || j * 32 + q * 8 < KVP_IN) loadf8(MEAN + (long long)bh * HD + j * 32 + q * 8, mu);
       #pragma unroll
       for (int t = 0; t < 8; t++) kv[j * 8 + t] -= mu[t];
     }
   }
   if (SV[(long long)bh * N_pad + HD + 2 * nt + 1] != 0.0f) {
     #pragma unroll
-    for (int s = 1; s < KPL; s <<= 1)
+    for (int s = 1; s < 8 * J2; s <<= 1)
       #pragma unroll
       for (int i = 0; i < KPL; i++)
         if (!(i & s)) {
@@ -296,6 +324,17 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
     for (int i = 0; i < KPL; i++) kv[i] = fmaf(kv[i], (q & 2) ? -1.0f : 1.0f, lane_xor<2>(kv[i]));
     #pragma unroll
     for (int i = 0; i < KPL; i++) kv[i] *= HSCALE;
+#if JO > 1
+    #pragma unroll
+    for (int p = 0; p < 8 * J2; p++) {
+      float s = 0.0f;
+      #pragma unroll
+      for (int o = 0; o < JO; o++) s += kv[p + 8 * J2 * o];
+      s *= 2.0f / JO;
+      #pragma unroll
+      for (int o = 0; o < JO; o++) kv[p + 8 * J2 * o] -= s;
+    }
+#endif
   }
   float kmax = 0.0f;
   #pragma unroll
@@ -305,7 +344,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   const float krow = live ? kmax : 0.0f;
   kmax = krow;
   if (live && !__builtin_isfinite(krow)) {
-    for (int t = 0; t < KPL; t++) SV[(long long)bh * N_pad + q * KPL + t] = __builtin_nanf("");
+    for (int t = 0; t < HD / 4; t++) SV[(long long)bh * N_pad + q * (HD / 4) + t] = __builtin_nanf("");
   }
   kmax = fmaxf(kmax, lane_xor<4>(kmax));
   kmax = fmaxf(kmax, lane_xor<8>(kmax));
@@ -340,13 +379,18 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   // ---- V ----
   // (the fences keep clang from hoisting every V load above the K work, which doubles the register count)
   __builtin_amdgcn_sched_barrier(0);
-  float vv[KPL];
+  float vv[VPL];
   #pragma unroll
-  for (int j = 0; j < KPL / 8; j++) {
+  for (int j = 0; j < VPL / 8; j++) {
     float tmp[8], mu[8], sd[8];
-    load8<T>(V + vbase + nl * v_sr + (long long)j * 32 + (long long)q * 8, tmp);
-    loadf8(VMEAN + (long long)bh * HD + j * 32 + q * 8, mu);
-    loadf8(SV + (long long)bh * N_pad + j * 32 + q * 8, sd);
+    if (KVP_IN == WHD || j * 32 + q * 8 < KVP_IN) {
+      load8<T>(V + vbase + nl * v_sr + (long long)j * 32 + (long long)q * 8, tmp);
+      loadf8(VMEAN + (long long)bh * HD + j * 32 + q * 8, mu);
+      loadf8(SV + (long long)bh * N_pad + j * 32 + q * 8, sd);
+    } else {
+      #pragma unroll
+      for (int t = 0; t < 8; t++) { tmp[t] = mu[t] = 0.0f; sd[t] = 1.0f; }
+    }
     #pragma unroll
     for (int t = 0; t < 8; t++)
       vv[j * 8 + t] = div_y(tmp[t] - mu[t], sd[t], __builtin_amdgcn_rcpf(sd[t]));
@@ -354,7 +398,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   }
   float vmax = 0.0f;
   #pragma unroll
-  for (int t = 0; t < KPL; t++) vmax = fmaxf(vmax, fabsf(vv[t]));
+  for (int t = 0; t < VPL; t++) vmax = fmaxf(vmax, fabsf(vv[t]));
   vmax = live ? vmax : 0.0f;
   vmax = fmaxf(vmax, lane_xor<1>(vmax));
   vmax = fmaxf(vmax, lane_xor<2>(vmax));
@@ -375,7 +419,7 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
   // a padding row clamps to [0, 0], which also turns a NaN (from a non-finite last row, mean or scale) into 0
   const float vlo = live ? -127.0f : 0.0f, vhi = live ? 127.0f : 0.0f;
   #pragma unroll
-  for (int j = 0; j < KPL / 8; j++) {
+  for (int j = 0; j < VPL / 8; j++) {
     #pragma unroll
     for (int t = 0; t < 8; t++) {
       float x = rintf(div_y(vv[j * 8 + t], fb, finv));
@@ -392,12 +436,22 @@ __device__ __forceinline__ void quant_body(const T* __restrict__ K, const T* __r
     u8* dst = V8T + (long long)bh * HD * N_pad + (long long)d * N_pad + (long long)blockIdx.x * BN + n0;
     *(u32x4*)(dst)      = r0;
     *(u32x4*)(dst + 16) = r1;
-#else
+#elif HD % 64 == 0
     const int d  = tid >> 2;
     const int n0 = (tid & 3) * 16;
-    const u32x4 r0 = *(const u32x4*)&vt[d * VT + n0];
     u8* dst = V8T + (long long)bh * HD * N_pad + (long long)d * N_pad + (long long)blockIdx.x * BN + n0;
-    *(u32x4*)(dst) = r0;
+    #pragma unroll
+    for (int i = 0; i < HD / 64; i++) {
+      const u32x4 r0 = *(const u32x4*)&vt[(d + 64 * i) * VT + n0];
+      *(u32x4*)(dst + (long long)(64 * i) * N_pad) = r0;
+    }
+#else
+    const int d  = tid >> 3;
+    const int n0 = (tid & 7) * 8;
+    u8* dst = V8T + (long long)bh * HD * N_pad + (long long)d * N_pad + (long long)blockIdx.x * BN + n0;
+    #pragma unroll
+    for (int i = 0; i < WHD / 32; i++)
+      if (HD == WHD || d + 32 * i < HD) *(u32x2*)(dst + (long long)(32 * i) * N_pad) = *(const u32x2*)&vt[(d + 32 * i) * VT + n0];
 #endif
   }
 }
